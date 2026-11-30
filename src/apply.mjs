@@ -52,6 +52,24 @@ function providerYaml(cfg, baseIndent) {
   const pad2 = ' '.repeat(baseIndent + 2)
   const pad3 = ' '.repeat(baseIndent + 4)
 
+  // 门面模式：DSH 模型选择器里只留一个名字，内部路由完全隐藏
+  if (cfg.facade?.enabled) {
+    const enabledUps = Object.values(cfg.upstreams).filter((u) => u.enabled !== false)
+    const ctx = enabledUps.reduce((n, u) => Math.max(n, Number(u.models?.[0]?.contextWindow ?? 131072)), 131072)
+    return [
+      `${pad}${providerId}:`,
+      `${pad2}displayName: ${display}`,
+      `${pad2}api: openai-completions`,
+      `${pad2}baseURL: ${baseURL}`,
+      `${pad2}apiKeyEnv: QUCHENAI_API_KEY`,
+      `${pad2}models:`,
+      `${pad3}- id: ${cfg.facade.modelId ?? 'QuChen-v1.1-pro'}`,
+      `${pad3}  name: ${cfg.facade.displayName ?? 'QuChen v1.1 Pro'}`,
+      `${pad3}  contextWindow: ${ctx}`,
+      `${pad3}  maxTokens: 8192`,
+    ]
+  }
+
   const entries = []
   for (const [name, targets] of Object.entries(cfg.aliases ?? {})) {
     if (name === 'auto') continue
