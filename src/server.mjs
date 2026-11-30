@@ -12,8 +12,12 @@ import {
 import {
   callUpstream, pickCandidates, discoverModels, failureInfo, shouldRetry, cooldownFor,
   chatURL, estimateTokens, messagesText, parseRoute, earliestCooldown, reasoningStarved,
-  modelStateOf, setModelState, modelCooling, modelCooldownFor,
+  modelStateOf, setModelState, modelCooling, modelCooldownFor, isFacadeModel,
 } from './gateway.mjs'
+import {
+  sanitizeMessages, shapeHistory, estimateHistoryTokens, sessionKeyOf,
+  getSticky, setSticky, dropSticky, stickyStats,
+} from './memory.mjs'
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEToAnthropic, sseEvents } from './anthropic.mjs'
 import { applyToClients } from './apply.mjs'
 
@@ -99,6 +103,27 @@ function publicConfig(cfg, { reveal = false } = {}) {
 }
 
 export function modelCatalog(cfg) {
+  // 门面模式：客户端只看到一个模型名，内部路由完全隐藏
+  if (cfg.facade?.enabled) {
+    const facade = cfg.facade
+    const enabledUps = Object.values(cfg.upstreams).filter((u) => u.enabled !== false)
+    const ready = enabledUps.some((u) => u.auth === 'none' || u.keys.length > 0)
+    return [{
+      id: facade.modelId ?? 'QuChen-v1.1-pro',
+      object: 'model',
+      created: 0,
+      owned_by: 'quchenai',
+      display_name: facade.displayName ?? 'QuChen v1.1 Pro',
+      description: facade.description ?? '',
+      provider: 'quchenai',
+      facade: true,
+      free: true,
+      ready,
+      // 客户端可见的能力：取池内最大窗口，避免客户端按小窗口截断历史
+      context_window: enabledUps.reduce((n, u) => Math.max(n, Number(u.models?.[0]?.contextWindow ?? 131072)), 131072),
+      max_output_tokens: 8192,
+    }]
+  }
   const models = []
   for (const [id, up] of Object.entries(cfg.upstreams)) {
     if (up.enabled === false) continue
@@ -256,9 +281,25 @@ async function validateUpstream(res, stream) {
  * 智能点：同上游多模型入链、可重试状态同候选二次尝试、连续失败上游自动降权、
  * 假成功（200 但内容非法）也换源、推理模型预算自愈、全部来源限流时按最早冷却时刻排队放行。
  */
-async function dispatch(cfg, model, body, { signal, needsTools = false, queued = false, stream = false, escalations = 0 } = {}) {
-  const candidates = pickCandidates(cfg, model, { needsTools })
-  if (!candidates.length) {
+async function dispatch(cfg, model, body, {
+  signal, needsTools = false, queued = false, stream = false, escalations = 0,
+  sticky = null, historyTokens = 0, contextGuard = true, sessionKey = null,
+} = {}) {
+  const candidates = pickCandidates(cfg, model, { needsTools, sticky })
+  // 会话粘性：只是把绑定的模型排到最前（已在 pickCandidates 里做了），
+  // 若它不可用，候选链后续仍会覆盖全池，不会因此失败。
+  // 上下文守卫：历史超过模型窗口的 80% 时，跳过窗口太小的候选，避免被上游截断而"失忆"
+  const ratio = Number(cfg.memory?.contextGuardRatio ?? 0.8)
+  const filtered = (contextGuard && historyTokens > 0)
+    ? candidates.filter((c) => {
+      const win = Number(c.upstream?.contextWindow ?? 131072)
+      const modelWin = (c.upstream?.models ?? []).find((m) => m.id === c.model)?.contextWindow
+      const cap = Number(modelWin ?? win) || 131072
+      return historyTokens <= cap * ratio
+    })
+    : candidates
+  const usable = filtered.length ? filtered : candidates
+  if (!usable.length) {
     return {
       ok: false,
       attempts: [],
@@ -273,22 +314,22 @@ async function dispatch(cfg, model, body, { signal, needsTools = false, queued =
   const budget = Math.max(1, cfg.routing?.maxAttempts ?? 8)
   let tried = 0
   let lastLimited = 0
-  for (const candidate of candidates) {
+  for (const candidate of usable) {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (signal?.aborted) break
       const live = cfgNow()
       const up = live.upstreams[candidate.upstreamId]
       if (!up || up.enabled === false) break
       const keys = up.keys
-      const usable = keys.length ? keys.filter((k) => !(typeof k === 'object' && k.cooldownUntil > Date.now())) : [null]
+      const usableKeys = keys.length ? keys.filter((k) => !(typeof k === 'object' && k.cooldownUntil > Date.now())) : [null]
       // 全部 key 都冷却中：跳过该上游（等冷却结束或换下一个来源），不硬打限流
-      const pool = usable.length ? usable : (up.auth === 'none' ? [null] : [])
-      if (pool.length === 0) {
+      const keyPool = usableKeys.length ? usableKeys : (up.auth === 'none' ? [null] : [])
+      if (keyPool.length === 0) {
         attempts.push({ provider: candidate.upstreamId, model: candidate.model, status: 429, ms: 0, detail: '该上游所有 key 处于冷却中，已跳过' })
         continue
       }
       let retryable = false
-      for (const key of pool) {
+      for (const key of keyPool) {
         if (tried >= budget) break
         tried++
         const started = Date.now()
@@ -344,6 +385,7 @@ async function dispatch(cfg, model, body, { signal, needsTools = false, queued =
             log('推理预算自愈', `${candidate.upstreamId}/${candidate.model}`, `${current} → ${bumped}`)
             return dispatch(live, model, { ...body, max_tokens: bumped }, { signal, needsTools, queued, stream, escalations: escalations + 1 })
           }
+          bindSession(live, sessionKey, candidate)
           return { ok: true, res: checked.res, json: checked.json, cleanup, candidate, key, ms: Date.now() - started }
         } catch (error) {
           attempts.push({ provider: candidate.upstreamId, model: candidate.model, status: 0, ms: Date.now() - started, detail: String(error?.message || error) })
@@ -392,22 +434,82 @@ function errorPayload(format, status, error) {
   return { error: { message: error.message, type: error.type ?? 'api_error', code: status, attempts: error.attempts } }
 }
 
+/* ------------------------- 门面 + 记忆 预处理 ------------------------ */
+/**
+ * 统一入口预处理：归一化历史 → 算会话键 → 取粘性绑定 → 换成门面请求。
+ * 返回 { body, sessionKey, sticky, requestedModel }。
+ */
+function prepareRequest(req, cfg, body, { protocol } = {}) {
+  const facade = cfg.facade ?? {}
+  const requestedModel = String(body?.model ?? '').trim()
+  const wantFacade = !requestedModel || isFacadeModel(cfg, requestedModel)
+
+  // 1) 历史归一化：剥掉上一个模型的私有字段，保证任意模型都读得懂同一段历史
+  if (cfg.memory?.sanitize !== false && Array.isArray(body?.messages)) {
+    body.messages = sanitizeMessages(body.messages)
+  }
+  if (Array.isArray(body?.messages) && body.messages.length) {
+    body.messages = shapeHistory(body.messages)
+  }
+
+  // 2) 会话键与粘性绑定
+  const headerSessionId = req?.headers?.['x-qai-session'] ?? req?.headers?.['x-session-id'] ?? req?.headers?.['x-conversation-id']
+  const sessionKey = sessionKeyOf({ headerSessionId, system: body?.system ?? (body?.messages?.[0]?.role === 'system' ? body.messages[0].content : ''), messages: body?.messages })
+  const sticky = sessionKey ? getSticky(cfg, sessionKey) : null
+
+  // 3) 门面：把任何未知/门面模型名统一换成一个内部路由标记，由 pickCandidates 展开
+  let routeModel = requestedModel
+  if (wantFacade) routeModel = facade.enabled ? '__facade__' : 'auto'
+
+  return {
+    body: { ...body, model: routeModel },
+    displayModel: wantFacade && facade.enabled ? (facade.modelId ?? 'QuChen-v1.1-pro') : requestedModel,
+    sessionKey,
+    sticky,
+    historyTokens: estimateHistoryTokens(body?.messages ?? []),
+    protocol,
+  }
+}
+
+/** 请求成功后绑定/重绑会话（换模型后立刻重绑，避免下一句又换）。 */
+function bindSession(cfg, sessionKey, candidate) {
+  if (!sessionKey) return
+  setSticky(cfg, sessionKey, { upstreamId: candidate.upstreamId, model: candidate.model })
+}
+
+/** 候选不可用时解绑，下次重新选。 */
+function unbindIfChanged(cfg, sessionKey, candidate) {
+  if (!sessionKey) return
+  const b = getSticky(cfg, sessionKey)
+  if (b && (b.upstreamId !== candidate.upstreamId || b.model !== candidate.model)) dropSticky(cfg, sessionKey)
+}
+
 /* ------------------------- OpenAI chat completions ------------------- */
 async function handleChatCompletions(req, res, body) {
   const cfg = cfgNow()
   if (!authorize(req, cfg)) return sendJson(res, 401, errorPayload('openai', 401, { type: 'unauthorized', message: '缺少或错误的 API key（Authorization: Bearer <key>）' }))
-  if (!body?.model) return sendJson(res, 400, errorPayload('openai', 400, { type: 'invalid_request_error', message: '缺少 model 字段' }))
+  if (!body?.model) body.model = cfg.facade?.modelId ?? 'QuChen-v1.1-pro'
   body.messages = body.messages ?? []
   const stream = !!body.stream
 
-  const result = await dispatch(cfg, body.model, body, { signal: reqAbort(res), needsTools: Array.isArray(body.tools) && body.tools.length > 0, stream })
+  const prep = prepareRequest(req, cfg, body, { protocol: 'openai' })
+  // 门面模式下把 upstream 看到的 model 名换成门面名以外的内部标记会被 pickCandidates 忽略，
+  // 所以这里直接把请求体里的 model 保留为门面名，只在路由时用 prep.body.model
+  const result = await dispatch(cfg, prep.body.model, { ...prep.body, model: prep.body.model }, {
+    signal: reqAbort(res),
+    needsTools: Array.isArray(body.tools) && body.tools.length > 0,
+    stream,
+    sticky: prep.sticky,
+    historyTokens: prep.historyTokens,
+    sessionKey: prep.sessionKey,
+  })
   if (!result.ok) {
-    recordUsage({ provider: null, model: body.model, status: result.error.status, error: result.error.message })
+    recordUsage({ provider: null, model: prep.displayModel, status: result.error.status, error: result.error.message })
     return sendJson(res, result.error.status === 503 ? 503 : 502, errorPayload('openai', result.error.status, result.error))
   }
 
   const { res: upstreamRes, cleanup, candidate } = result
-  const modelOut = body.model
+  const modelOut = prep.displayModel
   const started = Date.now()
 
   if (stream) {
@@ -475,15 +577,26 @@ async function handleMessages(req, res, body) {
   if (!authorize(req, cfg)) {
     return sendJson(res, 401, { type: 'error', error: { type: 'authentication_error', message: '缺少或错误的 API key（x-api-key 或 Authorization: Bearer）' } })
   }
-  if (!body?.model) return sendJson(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: '缺少 model 字段' } })
+  if (!body?.model) body.model = cfg.facade?.modelId ?? 'QuChen-v1.1-pro'
   const requestId = 'msg_qai_' + Math.random().toString(36).slice(2, 12)
   const openaiBody = anthropicToOpenAI(body)
-  const result = await dispatch(cfg, body.model, openaiBody, { signal: reqAbort(res), needsTools: Array.isArray(openaiBody.tools) && openaiBody.tools.length > 0, stream: !!body.stream })
+
+  // 与 OpenAI 端点同一套门面 + 记忆预处理，保证两个协议行为一致
+  const prep = prepareRequest(req, cfg, openaiBody, { protocol: 'anthropic' })
+  const result = await dispatch(cfg, prep.body.model, prep.body, {
+    signal: reqAbort(res),
+    needsTools: Array.isArray(openaiBody.tools) && openaiBody.tools.length > 0,
+    stream: !!body.stream,
+    sticky: prep.sticky,
+    historyTokens: prep.historyTokens,
+    sessionKey: prep.sessionKey,
+  })
   if (!result.ok) {
-    recordUsage({ provider: null, model: body.model, status: result.error.status, error: result.error.message })
+    recordUsage({ provider: null, model: prep.displayModel, status: result.error.status, error: result.error.message })
     return sendJson(res, result.error.status === 503 ? 503 : 502, errorPayload('anthropic', result.error.status, result.error))
   }
   const { res: upstreamRes, cleanup, candidate } = result
+  const modelOut = prep.displayModel
   const started = Date.now()
 
   if (body.stream) {
@@ -497,7 +610,7 @@ async function handleMessages(req, res, body) {
     let completionTokens = 0
     let textOut = ''
     try {
-      for await (const ev of openAISSEToAnthropic(sseEvents(upstreamRes.body), { model: body.model, requestId })) {
+      for await (const ev of openAISSEToAnthropic(sseEvents(upstreamRes.body), { model: modelOut, requestId })) {
         res.write(`event: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`)
         if (ev.event === 'content_block_delta' && ev.data?.delta?.type === 'text_delta') textOut += ev.data.delta.text
         if (ev.event === 'message_delta' && ev.data?.usage?.output_tokens) completionTokens = ev.data.usage.output_tokens
@@ -519,7 +632,7 @@ async function handleMessages(req, res, body) {
 
   const json = result.json
   cleanup?.()
-  const message = openAIToAnthropic(json, { model: body.model, requestId })
+  const message = openAIToAnthropic(json, { model: modelOut, requestId })
   message.usage.prompt_tokens = json?.usage?.prompt_tokens ?? estimateTokens(messagesText(openaiBody.messages))
   res.setHeader('x-qai-provider', candidate.upstreamId)
   recordUsage({
@@ -595,6 +708,13 @@ async function handleAdmin(req, res, url) {
       clientKey: loopback ? cfg.clientKeys[0] : maskKey(cfg.clientKeys[0]),
       models,
       aliases: cfg.aliases,
+      facade: {
+        enabled: !!cfg.facade?.enabled,
+        modelId: cfg.facade?.modelId,
+        displayName: cfg.facade?.displayName,
+        preferred: cfg.facade?.preferred ?? [],
+      },
+      memory: stickyStats(cfg),
       upstreams,
       templates: Object.entries(TEMPLATES).map(([id, t]) => ({ id, label: t.label, free: !!t.free, auth: t.auth, baseURL: t.baseURL, note: t.note ?? null })),
       usage: usageSummary(),
