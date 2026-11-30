@@ -133,60 +133,107 @@ function modelRank(upstream, modelId, now) {
   return { bucket: 1, key: 5000 }
 }
 
+/** 门面模型名是否命中（含大小写与常见拼写差异）。 */
+export function isFacadeModel(cfg, modelId) {
+  const text = String(modelId ?? '').trim().toLowerCase()
+  // 内部哨兵：网关自己把门面名换成这个标记，路由时必然走门面
+  if (text === '__facade__') return true
+  const facade = cfg.facade
+  if (!facade?.enabled) return false
+  if (!text) return true // 没给模型名也走门面
+  const ids = [facade.modelId, facade.displayName, 'quchen-v1.1-pro', 'quchen', 'qai', 'auto', 'qai-auto', 'qai-smart', 'default']
+    .filter(Boolean).map((x) => String(x).toLowerCase())
+  return ids.includes(text)
+}
+
+/** 首选/回避的正则集合。 */
+function preferenceRegexps(cfg) {
+  const facade = cfg.facade ?? {}
+  const preferred = (facade.preferred ?? []).map((s) => {
+    try { return new RegExp(s, 'i') } catch { return null }
+  }).filter(Boolean)
+  const avoid = (facade.avoid ?? []).map((s) => {
+    try { return new RegExp(s, 'i') } catch { return null }
+  }).filter(Boolean)
+  return { preferred, avoid }
+}
+
+/**
+ * 门面路由优先级：
+ *   0 = 命中首选名单（越靠前越好）
+ *   1 = 其他模型
+ *   2 = 命中「明确降智」名单（只在全都不可用时才用）
+ */
+function facadeRank(cfg, modelId) {
+  const { preferred, avoid } = preferenceRegexps(cfg)
+  for (let i = 0; i < preferred.length; i++) {
+    if (preferred[i].test(modelId)) return { group: 0, order: i }
+  }
+  for (const re of avoid) if (re.test(modelId)) return { group: 2, order: 99 }
+  return { group: 1, order: 50 }
+}
+
 /**
  * 选出可尝试的上游候选链。
- * 顺序：显式 provider → 别名表 → 模型 id 精确命中 → auto。
- * 排序：成功过的快模型 → 未知 → 失败过的 → 冷却中的（垫底，仅在没有别的时才用）。
+ * 顺序：显式 provider → 门面/别名 → 模型 id 精确命中 → 全池。
+ * 排序四档：成功过的快模型 → 未测 → 失败过 → 冷却中垫底。
+ * 门面模式下再叠加「首选名单」优先级。
  */
-export function pickCandidates(cfg, requestedModel, { needsTools = false } = {}) {
+export function pickCandidates(cfg, requestedModel, { needsTools = false, sticky = null } = {}) {
   const { provider, model } = parseRoute(requestedModel)
   const now = Date.now()
   const live = []
   const seen = new Set()
 
-  const consider = (upstreamId, modelId, sourceRank) => {
+  const consider = (upstreamId, modelId, sourceRank, facadeHint) => {
     const up = cfg.upstreams[upstreamId]
     if (!up || up.enabled === false) return
     if (!modelId) return
     const dedupe = `${upstreamId}\u0000${modelId}`
     if (seen.has(dedupe)) return
-    // 匿名上游不需要 key；需要 key 的必须有可用 key
     if (up.auth !== 'none' && availableKeys(up).length === 0) return
     seen.add(dedupe)
     const rank = modelRank(up, modelId, now)
     const toolsFit = needsTools ? (up.supportsTools === false ? 4 : up.supportsTools === true ? 0 : 2) : 0
     const tierBonus = up.tier === 'frontier' ? 0 : up.tier === 'balanced' ? 1 : 2
+    const fac = facadeHint ?? facadeRank(cfg, modelId)
     live.push({
       upstreamId,
       model: modelId,
       upstream: up,
-      rank: rank.bucket * 100 + rank.key / 1000 + sourceRank + toolsFit + tierBonus,
+      rank: fac.group * 1000 + fac.order * 10 + rank.bucket * 3 + rank.key / 10000 + sourceRank + toolsFit + tierBonus,
     })
   }
 
-  if (provider && provider !== 'auto') {
-    consider(provider, model, 0)
-  } else {
+  const facade = isFacadeModel(cfg, requestedModel)
+  // 候选为 0 时也要退回全池：客户端给了奇怪模型名不该直接 503
+  const autoLike = facade || live.length === 0 || model === 'auto' || provider === 'auto' || model === 'qai-auto' || model === 'qai-smart'
+
+  if (sticky) {
+    // 会话粘性优先：先只挂这个绑定，它不可用时再退回全池（外层还会补全池候选）
+    consider(sticky.upstreamId, sticky.model, 0, { group: 0, order: -5 })
+  }
+
+  if (!autoLike && provider && provider !== 'auto') {
+    consider(provider, model, 0, { group: 0, order: 0 })
+  } else if (!autoLike) {
     const alias = cfg.aliases?.[model]
     if (Array.isArray(alias)) {
       alias.forEach((target, i) => {
         if (target === 'auto') return
         const idx = target.indexOf('/')
-        if (idx > 0) consider(target.slice(0, idx), target.slice(idx + 1), i * 3)
+        if (idx > 0) consider(target.slice(0, idx), target.slice(idx + 1), i * 3, { group: 0, order: i })
       })
     }
-    if (provider !== 'auto') {
-      for (const [id, up] of Object.entries(cfg.upstreams)) {
-        if (up.enabled === false) continue
-        if (!up.models?.some((m) => m.id === model)) continue
-        consider(id, model, 10)
-      }
+    for (const [id, up] of Object.entries(cfg.upstreams)) {
+      if (up.enabled === false) continue
+      if (!up.models?.some((m) => m.id === model)) continue
+      consider(id, model, 10, { group: 0, order: 10 })
     }
   }
 
-  const wanted = live.length === 0 || model === 'auto' || provider === 'auto' || model === 'qai-smart' || model === 'smart'
-  if (wanted) {
-    // 把每个启用上游的全部模型都纳入池子，按模型级健康度排序
+  if (autoLike) {
+    // 全池纳入，由 facadeRank 决定优先级（deepseek-v4.1-flash 永远最先）
     for (const [id, up] of Object.entries(cfg.upstreams)) {
       if (up.enabled === false) continue
       for (const m of up.models ?? []) consider(id, m.id, 20)
