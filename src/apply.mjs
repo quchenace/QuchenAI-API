@@ -97,6 +97,12 @@ function providerYaml(cfg, baseIndent) {
  * 在 cordis.patch.yml 里 upsert llm-pi-ai 的 provider 段。
  * 纯文本行插入：保留用户原有注释、顺序与其他 provider。
  */
+/** 一行去掉缩进后的有效内容（空行/纯注释返回 ''）。 */
+function indentOf(line) {
+  const m = /^(\s*)/.exec(line)
+  return line.trim() === '' || line.trimStart().startsWith('#') ? -1 : m[1].length
+}
+
 export function patchDshProfile(cfg) {
   const profile = cfg.dsh?.profile ?? 'desktop'
   const dir = profileDir(profile)
@@ -107,7 +113,7 @@ export function patchDshProfile(cfg) {
   const lines = text.split(/\r?\n/)
   const result = { file, backup: backupPath, changed: false, notes: [] }
 
-  const idLineIdx = lines.findIndex((l) => /^\s*-\s*id:\s*llm-pi-ai\s*$/.test(l))
+  const idLineIdx = lines.findIndex((l) => /^-\s*id:\s*llm-pi-ai\s*$/.test(l))
   if (idLineIdx < 0) {
     // 没有 llm-pi-ai 条目：整段追加
     const block = [
@@ -124,41 +130,40 @@ export function patchDshProfile(cfg) {
     lines.push(...block, '')
     writeFileSync(file, lines.join('\n'), 'utf8')
     result.changed = true
-    result.notes.push('已追加 llm-pi-ai 条目（profiles 不存在该条目时）')
+    result.notes.push('已追加 llm-pi-ai 条目')
     return result
   }
 
-  // 找到块范围：下一个同级 "- " 开头行之前
+  // 顶层条目边界：只有「零缩进的 - 」或零缩进的正文才算下一个条目；
+  // 模型列表项（缩进 10 的 "- id:"）属于本条目，绝不能当边界，否则会误判导致重复追加。
   let blockEnd = lines.length
   for (let i = idLineIdx + 1; i < lines.length; i++) {
-    if (/^\s*-\s+\w/.test(lines[i]) || /^\S/.test(lines[i])) { blockEnd = i; break }
+    if (/^-\s/.test(lines[i]) || /^[^\s#]/.test(lines[i])) { blockEnd = i; break }
   }
   const block = lines.slice(idLineIdx, blockEnd)
-  const providersIdx = block.findIndex((l) => /^\s{4}providers:\s*$/.test(l))
+
+  const providersIdx = block.findIndex((l) => /^ {4}providers:\s*$/.test(l))
+  const fresh = providerYaml(cfg, 6)
+
   if (providersIdx < 0) {
-    // 直接在块内 config: 后加 providers
-    const configIdx = block.findIndex((l) => /^\s{2}config:\s*$/.test(l))
+    const configIdx = block.findIndex((l) => /^ {2}config:\s*$/.test(l))
     const insertAt = configIdx >= 0 ? configIdx + 1 : 2
-    block.splice(insertAt, 0, '    providers:')
-    block.splice(insertAt + 1, 0, ...providerYaml(cfg, 6))
+    block.splice(insertAt, 0, '    providers:', ...fresh)
+    result.notes.push(`已在 config 下新增 providers 与 ${providerId}`)
   } else {
-    // providers 下已有同 id → 替换；否则在 providers 后插入
-    const subStart = providersIdx + 1
-    let subEnd = block.length
-    for (let i = subStart; i < block.length; i++) {
-      if (/^\s{0,4}[^\s#]/.test(block[i]) && !/^\s{6}/.test(block[i])) { subEnd = i; break }
-    }
-    const existingStart = block.findIndex((l, i) => i >= subStart && i < subEnd && new RegExp(`^\\s{6}${providerId}:\\s*$`).test(l))
+    // 逐个缩进 6 的 provider 键定位；把同名的整段（含其缩进更深的子行）摘掉再插新段
+    const start = providersIdx + 1
+    const existingStart = block.findIndex((l, i) => i >= start && indentOf(l) === 6 && new RegExp(`^${providerId}:`).test(l.trim()))
     if (existingStart >= 0) {
-      let existingEnd = subEnd
-      for (let i = existingStart + 1; i < subEnd; i++) {
-        if (/^\s{0,6}[^\s#]/.test(block[i]) && !/^\s{8}/.test(block[i])) { existingEnd = i; break }
+      let existingEnd = block.length
+      for (let i = existingStart + 1; i < block.length; i++) {
+        const ind = indentOf(block[i])
+        if (ind >= 0 && ind <= 6) { existingEnd = i; break }
       }
-      const replacement = providerYaml(cfg, 6)
-      block.splice(existingStart, existingEnd - existingStart, ...replacement)
+      block.splice(existingStart, existingEnd - existingStart, ...fresh)
       result.notes.push(`已替换已有的 ${providerId} provider 段`)
     } else {
-      block.splice(subStart, 0, ...providerYaml(cfg, 6))
+      block.splice(start, 0, ...fresh)
       result.notes.push(`已在 providers 下新增 ${providerId}`)
     }
   }
