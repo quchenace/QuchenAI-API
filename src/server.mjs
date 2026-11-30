@@ -11,7 +11,7 @@ import {
 } from './core.mjs'
 import {
   callUpstream, pickCandidates, discoverModels, failureInfo, shouldRetry, cooldownFor,
-  chatURL, estimateTokens, messagesText, parseRoute, earliestCooldown,
+  chatURL, estimateTokens, messagesText, parseRoute, earliestCooldown, reasoningStarved,
 } from './gateway.mjs'
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEToAnthropic, sseEvents } from './anthropic.mjs'
 import { applyToClients } from './apply.mjs'
@@ -189,11 +189,15 @@ async function validateUpstream(res, stream) {
 }
 
 /**
+ * 判断一次成功响应是否"内容被 reasoning 吃光"（实现见 gateway.mjs，供两处共用）。
+ */
+
+/**
  * 依次尝试候选链，成功即返回。
  * 智能点：同上游多模型入链、可重试状态同候选二次尝试、连续失败上游自动降权、
- * 假成功（200 但内容非法）也换源、全部来源限流时按最早冷却时刻排队放行。
+ * 假成功（200 但内容非法）也换源、推理模型预算自愈、全部来源限流时按最早冷却时刻排队放行。
  */
-async function dispatch(cfg, model, body, { signal, needsTools = false, queued = false, stream = false } = {}) {
+async function dispatch(cfg, model, body, { signal, needsTools = false, queued = false, stream = false, escalations = 0 } = {}) {
   const candidates = pickCandidates(cfg, model, { needsTools })
   if (!candidates.length) {
     return {
@@ -257,6 +261,13 @@ async function dispatch(cfg, model, body, { signal, needsTools = false, queued =
           }
           if (key) markKeyOk(live, candidate.upstreamId, key)
           bumpHealth(live, candidate.upstreamId, true)
+          // 推理模型把预算吃光、正文为空：放大 4 倍预算重放一次（最多 2 次）
+          if (!stream && escalations < 2 && reasoningStarved(checked.json)) {
+            const current = Number(body.max_tokens) || 2048
+            const bumped = Math.min(current * 4, 32000)
+            log('推理预算自愈', `${candidate.upstreamId}/${candidate.model}`, `${current} → ${bumped}`)
+            return dispatch(live, model, { ...body, max_tokens: bumped }, { signal, needsTools, queued, stream, escalations: escalations + 1 })
+          }
           return { ok: true, res: checked.res, json: checked.json, cleanup, candidate, key, ms: Date.now() - started }
         } catch (error) {
           attempts.push({ provider: candidate.upstreamId, model: candidate.model, status: 0, ms: Date.now() - started, detail: String(error?.message || error) })

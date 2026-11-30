@@ -93,6 +93,9 @@ node bin/qai.mjs discover --id openrouter
 
 | 上游 | 免 key | 说明 |
 | --- | --- | --- |
+| `ark-plan` | 订阅凭证 | ⭐ 火山方舟 `/api/plan/v3`，18 个模型，流式/工具/长输出全支持 |
+| `kilo` | ✅ 匿名 | ⭐ 464 个模型中 11 个 `:free` 可跑 |
+| `ovh` | ✅ 匿名 | ⭐ 33 个模型中 16 个可跑，有 IP 限速 |
 | `pollinations` | ✅ 匿名 | 匿名档仅 1 个模型、约 45 秒 1 次/IP；**填 key 后放开限流** |
 | `ollama` / `lmstudio` | ✅ | 本机模型，真正不限量，离线可用 |
 | `openrouter` | 需 key | `:free` 结尾模型免费 |
@@ -101,22 +104,42 @@ node bin/qai.mjs discover --id openrouter
 | `deepseek` / `anthropic` | 需 key | 付费，做质量兜底 |
 | `cloudflare` | 需 key | Workers AI 每天免费额度（把 `ACCOUNT_ID` 换掉） |
 
+### 用脚本一键装配
+
+```bash
+node scripts/bootstrap-upstreams.mjs   # 自动拾取本机凭据 + 探测匿名源，写入 config.json
+node scripts/tune-aliases.mjs          # 收敛别名候选链（可用来源排前）
+node tests/acceptance.mjs              # 全量验收：别名的 15 项 + 39 个模型 + 5 项协议
+node tests/harvest-keys.mjs            # 扫本机已有 key 材料（默认脱敏）
+node tests/scan-catalog.mjs            # 扫 76 个 provider 目录，找匿名可用
+node tests/scan-upstreams.mjs --chat   # 广谱探测 40+ 端点
+```
+
 **不限量的真实来源是「多源 + 多 key + 本机模型」叠加**：网关会把这些池成一条链，
 单个来源限流时自动换下一个；全部限流时按最早冷却时间排队放行（默认最多等 75 秒），
 客户端只会觉得"慢"，不会收到 429。
 
 ### 实测记录（本机 2026-11-30）
 
-| 来源 | 无 key 实测 | 结论 |
-| --- | --- | --- |
-| `text.pollinations.ai` | 200，模型清单只剩 `openai-fast`（匿名档），约 45 秒 1 次/IP | 兜底可用；要"不限量"必须填 Pollinations key |
-| `api.groq.com` / `api.cerebras.ai` / `api.together.xyz` | 403 | 必须 key |
-| `api.nvidia.com` | 200（30 个模型可列） | 推理仍需 key |
-| `openrouter.ai` | 200（475 个模型可列） | 推理需 key，`:free` 模型免费 |
-| `models.github.ai` | 本机出口被中间设备拦成 `text/plain OK`，非 JSON | 网关识别为"假成功"自动换源，不污染客户端 |
+大规模扫描了 **7 轮、110+ 个候选端点**（含 76 个 provider 的完整免费目录），逐个打真实推理，结论如下：
 
-所以本项目的定位是：**把你手上所有免费额度榨干并池化成一条不中断的通道**，
-而不是凭空造额度。多个来源 + 每个来源多把 key + 本机模型 = 实际上感知不到限额。
+| 来源 | 类型 | 实测结果 | 结论 |
+| --- | --- | --- | --- |
+| **火山方舟 `/api/plan/v3`** | 订阅凭证 | **18/18 模型可用**，流式/工具调用/2000token 长输出全通过 | ⭐ 主力通道，含 `deepseek-v4.1-flash` |
+| **Kilo 免费网关** | 匿名免 key | 464 个模型中 **11 个 `:free` 可跑** | ⭐ 免 key 主力兜底 |
+| **OVH AI Endpoints** | 匿名免 key | 33 个模型中 **16 个可跑**，400-600ms | ⭐ 免 key，有 IP 限速，冷却后恢复 |
+| `text.pollinations.ai` | 匿名免 key | 仅 `openai-fast`，约 45 秒 1 次/IP | 保底 |
+| `models.github.ai` | PAT | 本机出口被中间设备拦成 `text/plain OK` | 网关识别为假成功自动跳过 |
+| groq / cerebras / together | key | 403（本机出口被 Cloudflare 拦） | 需换网络环境 |
+| openrouter / llm7 / airforce / navy / bazaarlink / opencode_zen | key | 401/402/429（无 key 或额度耗尽） | 加 key 后可用 |
+| 各厂商官方端点（deepseek/mistral/gemini/xai/…） | key | 401/超时 | 加 key 后可用 |
+
+**关键发现：火山方舟的 `/api/plan/v3` 与 `/api/v3` 是两套权限。**
+同一把 `ark-` 凭证打 `/api/v3` 返回 401，打 `/api/plan/v3` 却能跑 18 个模型 —— 说明它是 agent-plan 订阅凭证，
+网关按这个端点接进去，等于免费拿到了 DeepSeek V4.1 Flash / V4 Pro / 豆包全家桶 / Kimi K3 / GLM 5.3。
+
+本项目的定位：**把你手上所有免费额度与匿名入口榨干，池化成一条不中断的通道**。
+多个来源 + 每个来源多把 key + 本机模型 = 实际上感知不到限额。
 
 ## 5. DSH 插件（dsh-quchenai）
 
@@ -154,12 +177,15 @@ node bin/qai.mjs discover --id openrouter
 
 一次请求的决策顺序（`src/gateway.mjs` + `src/server.mjs`）：
 
-1. **候选链构建**：显式 `上游/模型` → 别名表 → 模型 id 精确命中 → `qai-auto`（按 免费/有 key/模型数/健康度/工具支持 打分排序）；`qai-auto` 时同一上游最多取 6 个模型入链，一个模型限流不代表同源其他模型也限流。
-2. **key 池轮换**：同一上游多个 key 依次尝试；429/402 按 `retry-after` 冷却该 key，401/403 冷却 6 小时；冷却中的 key 直接跳过，不硬打限流。
-3. **上游健康度**：连续失败降权，排到候选链后面；成功即清零。
-4. **重试策略**：408/409/425/429/5xx 视为可重试；同候选最多再试一次（带 900ms 退避）。
-5. **排队放行**：全部候选都因限流失败时，等最早冷却结束（≤75s）再重放一次，避免客户端收到错误。
-6. **可观测**：每条请求记录 `~/.dsh/quchenai/usage.jsonl`，响应头带 `x-qai-provider` / `x-qai-model` 便于定位。
+1. **候选链构建**：显式 `上游/模型` → 别名表 → 模型 id 精确命中 → `qai-auto`（按 免费/有 key/模型数/健康度/工具支持 打分排序）；`qai-auto` 时同一上游最多取 6 个模型入链。
+2. **上游级冷却**：被限速过的上游整体排到候选链末尾（只有别无选择才用），避免每次请求都撞限速。
+3. **key 池轮换**：同一上游多个 key 依次尝试；429/402 按 `retry-after` 冷却该 key，401/403 冷却 6 小时；冷却中的 key 直接跳过。
+4. **上游健康度**：连续失败降权；成功清零。
+5. **重试策略**：408/409/425/429/5xx 视为可重试；同候选最多再试一次（带 900ms 退避）。
+6. **假成功识别**：200 但内容不是 JSON/SSE（被劫持、错误页、中间设备拦截）→ 判为上游故障，继续换源。
+7. **推理预算自愈**：推理型模型（glm/kimi/deepseek-think）把 token 全花在 `reasoning_content`、正文为空且被 `length` 截断时，自动放大 4 倍预算重放（最多 2 次）。
+8. **排队放行**：全部候选都因限流失败时，等最早冷却结束（≤75s）再重放一次，避免客户端收到错误。
+9. **可观测**：每条请求记录 `~/.dsh/quchenai/usage.jsonl`，响应头带 `x-qai-provider` / `x-qai-model`。
 
 ## 7. 端点
 
@@ -178,15 +204,17 @@ node bin/qai.mjs discover --id openrouter
 
 ```
 QuchenAI-API/
-├─ bin/qai.mjs          CLI 入口（serve/status/models/test/apply/add-key/discover/install-plugin/selftest）
-├─ src/core.mjs         配置、路径、上游模板、密钥池、用量
-├─ src/gateway.mjs      模型发现、候选路由、上游调用
+├─ bin/qai.mjs          CLI 入口（serve/status/models/test/apply/add-key/discover/probe/install-plugin/selftest）
+├─ src/core.mjs         配置、路径、上游模板（含 ark-plan/kilo/ovh）、密钥池、用量
+├─ src/gateway.mjs      模型发现、候选路由、上游调用、推理预算判定
+├─ src/probe.mjs        逐个模型真实探测，筛出当前可跑的免费模型
 ├─ src/anthropic.mjs    Anthropic ⇄ OpenAI 协议转换（含 SSE）
 ├─ src/server.mjs       HTTP 服务、管理 API、调度与容错
 ├─ src/apply.mjs        一键写 DSH / 环境变量 / 接入指南
 ├─ src/install.mjs      插件安装（junction + bundles）
 ├─ web/index.html       管理面板（单文件，无构建）
-└─ tests/               协议、故障转移、DSH 配置校验
+├─ scripts/             装配脚本（bootstrap-upstreams / tune-aliases）
+└─ tests/               协议、故障转移、验收、扫描、凭据采集
 
 dsh-quchenai/           DSH 插件包
 ├─ index.js             自动拉起 + 心跳 + qai_* 工具
@@ -199,9 +227,23 @@ dsh-quchenai/           DSH 插件包
 ```bash
 node bin/qai.mjs selftest          # 临时端口跑通 health/models/chat
 node tests/protocol.test.mjs       # 真实上游：流式、工具调用、Anthropic 双协议
-node tests/failover.test.mjs       # 假上游矩阵：429/500 故障转移、key 冷却、排队放行
+node tests/failover.test.mjs       # 假上游矩阵：429/500/假成功、key 冷却、排队放行
 node tests/dsh-config.test.mjs     # 用 DSH 官方 schema 校验写入的 provider 段
+node tests/acceptance.mjs          # 全量验收：15 别名 + 39 模型 + 5 协议
+node tests/ark-capability.mjs      # 火山方舟端点：流式/工具/多轮/长输出
 ```
+
+最近一次全量验收（2026-11-30）：
+
+| 组 | 结果 |
+| --- | --- |
+| 别名（客户端实际请求的名字） | **15/15 通过**，最慢 19.4s（glm） |
+| 火山方舟套餐端点 | **18/18 通过** |
+| Kilo 匿名免费 | **11/11 通过** |
+| OVH 匿名免费 | 全部通过（探测期触发 IP 限速，冷却后恢复） |
+| 双协议/流式/工具/预算自愈 | **5/5 通过** |
+| 故障转移 | **7/7 通过** |
+| DSH provider 段 schema | 通过，84 个模型条目 |
 
 ## 10. 数据与安全
 

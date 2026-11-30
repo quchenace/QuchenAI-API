@@ -8,3 +8,9 @@ docs/dotenv.before-qai
 *.bak
 .env
 config.json
+docs/harvest.json
+docs/probe-result.json
+docs/ark-plan-models.json
+docs/scan-catalog.json
+docs/scan-list.json
+docs/scan-chat.json

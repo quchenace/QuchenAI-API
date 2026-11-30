@@ -85,18 +85,25 @@ export async function discoverModels(upstream, { timeoutMs = 20000 } = {}) {
 /**
  * 选出可尝试的上游候选链。
  * 顺序：显式 provider → 别名表 → 所有启用上游中含该模型的 → auto（按健康度+能力排序）。
+ * 上游级冷却中的来源会排到最后（除非它是唯一选择），避免每次请求都撞限速。
  */
 export function pickCandidates(cfg, requestedModel, { needsTools = false } = {}) {
   const { provider, model } = parseRoute(requestedModel)
+  const now = Date.now()
   const out = []
-  const push = (upstreamId, modelId) => {
+  const cooling = []
+  const push = (upstreamId, modelId, bucket = out) => {
     const up = cfg.upstreams[upstreamId]
     if (!up || up.enabled === false) return
     if (!modelId) return
     if (out.some((c) => c.upstreamId === upstreamId && c.model === modelId)) return
+    if (cooling.some((c) => c.upstreamId === upstreamId && c.model === modelId)) return
     const keys = availableKeys(up)
     if (keys.length === 0) return
-    out.push({ upstreamId, model: modelId, upstream: up })
+    const entry = { upstreamId, model: modelId, upstream: up }
+    // 上游整体在冷却（被限速过）→ 排到最后，只有别的都没了才用它
+    if ((up.health?.cooldownUntil ?? 0) > now) cooling.push(entry)
+    else bucket.push(entry)
   }
 
   if (provider && provider !== 'auto') {
@@ -111,7 +118,6 @@ export function pickCandidates(cfg, requestedModel, { needsTools = false } = {})
       }
     }
     if (provider !== 'auto') {
-      // 全局扫描：模型 id 精确命中的上游
       for (const [id, up] of Object.entries(cfg.upstreams)) {
         if (up.enabled === false) continue
         if (!up.models?.some((m) => m.id === model)) continue
@@ -123,23 +129,20 @@ export function pickCandidates(cfg, requestedModel, { needsTools = false } = {})
   const wanted = out.length === 0 || model === 'auto' || provider === 'auto'
   if (wanted) {
     const enabled = Object.values(cfg.upstreams).filter((u) => u.enabled !== false && availableKeys(u).length > 0)
-    const now = Date.now()
     const score = (u) => {
       const keys = availableKeys(u).filter(Boolean).length
       const health = u.health ?? {}
-      const cooling = (health.cooldownUntil ?? 0) > now ? -6 : 0
+      const cool = (health.cooldownUntil ?? 0) > now ? -6 : 0
       const recentFail = (health.failStreak ?? 0) > 0 ? -3 : 0
       const tool = needsTools ? (u.supportsTools === false ? -4 : u.supportsTools === true ? 3 : 0) : 0
-      return (u.free ? 3 : 0) + (keys > 0 ? 2 : 0) + (u.models?.length ? 1 : 0) + recentFail + tool + cooling
+      return (u.free ? 3 : 0) + (keys > 0 ? 2 : 0) + (u.models?.length ? 1 : 0) + recentFail + tool + cool
     }
     enabled.sort((a, b) => score(b) - score(a))
     for (const up of enabled) {
-      const models = up.models ?? []
-      // 同上游多模型入链：一个模型限流时换同源其他模型，未必所有模型都限流
-      for (const m of models.slice(0, 6)) push(up.id, m.id)
+      for (const m of (up.models ?? []).slice(0, 6)) push(up.id, m.id)
     }
   }
-  return out
+  return [...out, ...cooling]
 }
 
 /** 所有候选里最早结束冷却的时刻；没有冷却返回 null。 */
@@ -230,4 +233,15 @@ export function shouldRetry(cfg, status) {
   return list.includes(status) || status === 0
 }
 
-export { authHeaders, estimateTokens, messagesText, cooldownFor, rewriteBody }
+export { authHeaders, estimateTokens, messagesText, cooldownFor, rewriteBody, reasoningStarved }
+
+/** 推理型模型把 token 全花在 reasoning_content、正文为空、且被 length 截断。 */
+function reasoningStarved(json) {
+  if (!json || typeof json !== 'object') return false
+  const choice = json.choices?.[0]
+  if (!choice) return false
+  const msg = choice.message ?? {}
+  const content = typeof msg.content === 'string' ? msg.content.trim() : ''
+  const reasoning = msg.reasoning_content ?? msg.reasoning ?? choice.delta?.reasoning_content
+  return content.length === 0 && String(reasoning ?? '').length > 0 && choice.finish_reason === 'length'
+}
