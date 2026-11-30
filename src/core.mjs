@@ -305,7 +305,45 @@ export const TEMPLATES = {
   },
 }
 
-/** 默认别名：全部走匿名免费来源。用户自己的付费凭证不参与路由。 */
+/** 单一门面模型：客户端只看到一个名字，网关内部自动选路。 */
+export const DEFAULT_FACADE = {
+  enabled: true,
+  modelId: 'QuChen-v1.1-pro',
+  displayName: 'QuChen v1.1 Pro',
+  description: '统一门面模型：按优先级自动选用当前可用的最强上游模型。',
+  /**
+   * 首选名单（正则，按优先级）。命中即排到候选链最前。
+   * 用户要求「最好是 deepseek-v4.1-flash」，所以它排第一。
+   */
+  preferred: [
+    'deepseek-v4\\.1-flash',
+    'deepseek-v4-flash',
+    'deepseek-v4-pro',
+    'deepseek',
+    'nemotron-3-ultra',
+    'particle-1',
+    'gpt-oss-120b',
+    'qwen3\\.5-397',
+    'qwen3\\.6-35',
+    'llama-3_3-70b|llama-3\\.3-70b',
+    'nemotron-3\\.5-super',
+  ],
+  /** 明确降智的模型，只在全都不可用时才用。 */
+  avoid: ['lfm-|1\\.7b|nano|\\bmini\\b|\\blite\\b|lightning|laguna-xs|0\\.6b|guard'],
+}
+
+/** 统一记忆默认值。 */
+export const DEFAULT_MEMORY = {
+  /** 会话粘性：同一段对话尽量绑同一个模型，换源才重绑。 */
+  sticky: true,
+  stickyTtlMs: 30 * 60 * 1000,
+  maxSessions: 200,
+  /** 历史归一化：剥掉上一个模型的私有字段，保证任意模型都读得懂。 */
+  sanitize: true,
+  /** 上下文守卫：历史超过模型窗口的多少比例时，试图换更大的模型。 */
+  contextGuardRatio: 0.8,
+  bindings: {},
+}
 export const DEFAULT_ALIASES = {
   'deepseek-v4.1-flash': ['kilo/kilo-auto/free', 'ovh/DeepSeek-V4.1-Flash-1017', 'pollinations/openai-fast'],
   'deepseek-v4.1-flash-think': ['kilo/nvidia/nemotron-3-ultra-550b-a55b:free', 'kilo/kilo-auto/free', 'pollinations/openai-fast'],
@@ -378,6 +416,10 @@ export function defaultConfig() {
       anthropic: { ...templateUpstream('anthropic'), enabled: false },
     },
     aliases: { ...DEFAULT_ALIASES },
+    // 单一门面模型：客户端只看到一个名字，内部自动选路
+    facade: { ...DEFAULT_FACADE },
+    // 统一记忆：会话粘性 + 历史归一化
+    memory: { ...DEFAULT_MEMORY },
     dsh: {
       providerId: 'quchenai',
       displayName: 'QuchenAI 免费网关',
@@ -411,6 +453,8 @@ export function normalizeConfig(raw) {
   cfg.clientKeys = Array.isArray(cfg.clientKeys) && cfg.clientKeys.length ? cfg.clientKeys.map(String) : base.clientKeys
   cfg.routing = { ...base.routing, ...(raw.routing ?? {}) }
   cfg.aliases = { ...base.aliases, ...(raw.aliases ?? {}) }
+  cfg.facade = { ...base.facade, ...(raw.facade ?? {}) }
+  cfg.memory = { ...base.memory, ...(raw.memory ?? {}) }
   cfg.dsh = { ...base.dsh, ...(raw.dsh ?? {}) }
   cfg.stats = { ...base.stats, ...(raw.stats ?? {}) }
   const ups = {}
