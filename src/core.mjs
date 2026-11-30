@@ -272,8 +272,10 @@ export const TEMPLATES = {
     ],
     note: '匿名可用，33 个模型中 16 个可跑，约 400-600ms。',
   },
+  // 仅作为「用户自备凭证」的模板存在：默认不启用、不自动拾取 key、不参与任何别名路由。
+  // 想用必须自己在面板粘 key（消耗你自己的套餐额度，网关不替你决定）。
   'ark-plan': {
-    label: '火山方舟 套餐端点（订阅凭证）',
+    label: '火山方舟 套餐端点（需你自备凭证，默认不启用）',
     kind: 'openai',
     baseURL: 'https://ark.cn-beijing.volces.com/api/plan/v3',
     modelsURL: null,
@@ -299,24 +301,25 @@ export const TEMPLATES = {
       { id: 'glm-latest', name: 'GLM Latest' },
       { id: 'ark-code-latest', name: 'Ark Code Latest' },
     ],
-    note: '订阅凭证只认 /api/plan/v3；18 个模型实测可用，支持流式/工具调用/长输出。',
+    note: '这是你自己的付费套餐，有额度限制。网关默认不启用、不会自动读取你的凭据；要接请手动粘 key，且建议只在你愿意消耗额度时打开。',
   },
 }
 
-/** 默认别名：把这些"家族名"解析到可用候选，客户端不用记上游前缀。 */
+/** 默认别名：全部走匿名免费来源。用户自己的付费凭证不参与路由。 */
 export const DEFAULT_ALIASES = {
-  // 用户主力模型：优先真实订阅端点，再退匿名免费池
-  'deepseek-v4.1-flash': ['ark-plan/deepseek-v4.1-flash', 'ovh/DeepSeek-V4.1-Flash-1017', 'kilo/kilo-auto/free', 'pollinations/openai-fast'],
-  'deepseek-v4.1-flash-think': ['ark-plan/deepseek-v4.1-flash', 'ark-plan/deepseek-v4-pro', 'kilo/nvidia/nemotron-3-ultra-550b-a55b:free'],
-  'deepseek-v4.1-flash-economy': ['ark-plan/deepseek-v4.1-flash-economy', 'ark-plan/deepseek-v4.1-flash'],
-  'deepseek-v4-pro': ['ark-plan/deepseek-v4-pro', 'ark-plan/deepseek-latest'],
-  'deepseek': ['ark-plan/deepseek-v4-flash', 'ark-plan/deepseek-latest', 'ovh/DeepSeek-V4.1-Flash-1017', 'pollinations/openai-fast'],
-  'deepseek-flash': ['ark-plan/deepseek-v4-flash', 'ark-plan/deepseek-v4.1-flash', 'ovh/DeepSeek-V4.1-Flash-1017'],
-  'doubao': ['ark-plan/doubao-seed-evolving', 'ark-plan/doubao-seed-2.1-pro', 'ark-plan/doubao-seed-2.0-mini'],
-  'kimi': ['ark-plan/kimi-k3', 'ark-plan/kimi-k2.7-code', 'ark-plan/kimi-latest'],
-  'glm': ['ark-plan/glm-5.3', 'ark-plan/glm-5.3-flash', 'ark-plan/glm-latest'],
-  'qwen': ['ovh/Qwen3.5-397B-A17B', 'ovh/Qwen3.8-27B', 'ovh/Qwen3.5-9B'],
-  'oss': ['ovh/gpt-oss-120b', 'ovh/gpt-oss-20b', 'kilo/openrouter/free'],
+  'deepseek-v4.1-flash': ['kilo/kilo-auto/free', 'ovh/DeepSeek-V4.1-Flash-1017', 'pollinations/openai-fast'],
+  'deepseek-v4.1-flash-think': ['kilo/nvidia/nemotron-3-ultra-550b-a55b:free', 'kilo/kilo-auto/free', 'pollinations/openai-fast'],
+  'deepseek-v4.1-flash-economy': ['kilo/kilo-auto/small', 'kilo/kilo-auto/free', 'pollinations/openai-fast'],
+  'deepseek-v4-pro': ['kilo/nvidia/nemotron-3-ultra-550b-a55b:free', 'kilo/kilo-auto/free', 'ovh/DeepSeek-V4.1-Flash-1017'],
+  'deepseek': ['kilo/kilo-auto/free', 'ovh/DeepSeek-V4.1-Flash-1017', 'pollinations/openai-fast'],
+  'deepseek-flash': ['kilo/kilo-auto/free', 'kilo/kilo-auto/small', 'ovh/DeepSeek-V4.1-Flash-1017'],
+  'doubao': ['kilo/kilo-auto/free', 'kilo/baidu/ernie-5.5-flash-preview:free', 'pollinations/openai-fast'],
+  'kimi': ['kilo/kilo-auto/free', 'kilo/recursive/flint-v1.0:free', 'kilo/openrouter/free'],
+  'glm': ['kilo/kilo-auto/free', 'kilo/nvidia/nemotron-3-ultra-550b-a55b:free', 'ovh/Qwen3.8-27B'],
+  'qwen': ['kilo/kilo-auto/small', 'kilo/baidu/ernie-5.5-flash-preview:free', 'ovh/qwen3.6-35b-a3b', 'ovh/Qwen3.8-27B'],
+  'oss': ['kilo/openrouter/free', 'kilo/kilo-auto/free', 'ovh/gpt-oss-120b', 'ovh/gpt-oss-20b'],
+  'mistral': ['ovh/Mistral-Small-3.2-24B-Instruct-2506', 'kilo/kilo-auto/free'],
+  'free': ['kilo/kilo-auto/free', 'kilo/kilo-auto/small', 'kilo/baidu/ernie-5.5-flash-preview:free', 'pollinations/openai-fast'],
   'qai-auto': ['auto'],
   'auto': ['auto'],
 }
@@ -358,7 +361,6 @@ export function defaultConfig() {
       retryOn: [408, 409, 425, 429, 500, 502, 503, 504, 529],
     },
     upstreams: {
-      'ark-plan': { ...templateUpstream('ark-plan'), enabled: true },
       kilo: { ...templateUpstream('kilo'), enabled: true },
       ovh: { ...templateUpstream('ovh'), enabled: true },
       pollinations: templateUpstream('pollinations'),
