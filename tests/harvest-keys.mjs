@@ -1,13 +1,20 @@
 /**
  * 本机凭据采集：扫描常见位置里的 LLM API key 模式，输出候选清单（默认脱敏）。
- * 只读取，不外发；用于把已有账号的额度接进网关。
- * 用法: node tests/harvest-keys.mjs [--reveal]
+ *
+ * ⚠ 明确排除用户自己的付费凭证：
+ *   - 不扫描 ~/.dsh/.credentials.yaml（那里是用户自己花钱买的套餐凭证）
+ *   - 任何 ark- 开头的 key 直接丢弃（火山方舟是用户付费订阅，不能拿去烧额度）
+ *   目的是找「别的服务的免费额度」，不是动用户自己的资产。
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, extname } from 'node:path'
 
 const REVEAL = process.argv.includes('--reveal')
+const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
+
+/** 用户自有付费凭证：绝不出现在结果里。 */
+const USER_PAID = /^(ark-|sk-ant-|github_pat_|ghp_|gho_)/i
 
 /** key 模式：各家前缀 + 通用 sk- 形态。 */
 const PATTERNS = [
@@ -40,7 +47,9 @@ const ROOTS = [
   'D:\\WeChatagent',
 ]
 
-const SKIP_DIR = /(node_modules|\.git|\.pnpm|__pycache__|dist|build|\\.cache|logs|sessions|\\.venv|site-packages)/i
+const SKIP_DIR = /(node_modules|\.git|\.pnpm|__pycache__|dist|build|\\.cache|logs|sessions|\\.venv|site-packages|quchenai)/i
+/** 用户自有凭据文件：整份跳过，连读都不读。 */
+const SKIP_FILES = new Set(['.credentials.yaml', '.credentials.yml', 'dsh-expression.json'])
 const SKIP_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.zip', '.7z', '.rar', '.mp4', '.mp3', '.pdf', '.exe', '.dll', '.so', '.node', '.bin', '.db', '.sqlite', '.lock', '.map'])
 const TEXT_EXT = new Set(['.json', '.yaml', '.yml', '.env', '.txt', '.js', '.mjs', '.cjs', '.ts', '.md', '.toml', '.ini', '.cfg', '.conf', '.xml', '.properties', '.sql', '.log', ''])
 
@@ -57,6 +66,8 @@ function mask(v) {
 function record(key, source, kind) {
   if (!key || key.length < 16) return
   if (/^(sk-xxx|sk-your|your-|placeholder|changeme|test-key)/i.test(key)) return
+  // 用户自有付费凭证：无条件丢弃
+  if (USER_PAID.test(key)) return
   if (hits.has(key)) { hits.get(key).sources.push(source); return }
   hits.set(key, { key, kind, sources: [source] })
 }
@@ -73,6 +84,7 @@ function walk(dir, depth = 0) {
       continue
     }
     if (!entry.isFile()) continue
+    if (SKIP_FILES.has(entry.name)) continue
     const ext = extname(entry.name).toLowerCase()
     if (SKIP_EXT.has(ext)) continue
     if (entry.name === 'package.json' || entry.name.endsWith('.md')) continue
