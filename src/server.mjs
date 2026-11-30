@@ -2,7 +2,7 @@
  * QuchenAI-API HTTP 服务：OpenAI / Anthropic 兼容端点 + 管理面板 API。
  */
 import { createServer } from 'node:http'
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -12,6 +12,7 @@ import {
 import {
   callUpstream, pickCandidates, discoverModels, failureInfo, shouldRetry, cooldownFor,
   chatURL, estimateTokens, messagesText, parseRoute, earliestCooldown, reasoningStarved,
+  modelStateOf, setModelState, modelCooling, modelCooldownFor,
 } from './gateway.mjs'
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEToAnthropic, sseEvents } from './anthropic.mjs'
 import { applyToClients } from './apply.mjs'
@@ -133,7 +134,50 @@ export function modelCatalog(cfg) {
 /* --------------------------- 上游调用封装 --------------------------- */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-/** 上游健康度：连续失败会把它排到候选链后面，限流会写入冷却时间。 */
+/* -------- 进程内共享配置 --------
+ * 关键：dispatch 每次请求都要读配置，但模型级冷却状态是刚写进对象的、
+ * 还没落盘。如果每次都 loadConfig() 重新读盘，这些状态会被立刻丢弃，
+ * 表现为「同一个死模型被反复撞」。所以这里维持一份带 mtime 失效的共享实例。 */
+let cfgCache = { cfg: null, mtime: 0 }
+
+export function cfgNow() {
+  let mtime = 0
+  try { mtime = statSync(paths.config).mtimeMs } catch { /* 首次尚未生成 */ }
+  if (!cfgCache.cfg || mtime !== cfgCache.mtime) {
+    cfgCache.cfg = loadConfig()
+    cfgCache.mtime = mtime
+  }
+  return cfgCache.cfg
+}
+
+/** 落盘并把共享实例的 mtime 对齐，避免自己写完后立刻失效重读。 */
+export function persistNow(cfg) {
+  saveConfig(cfg)
+  try { cfgCache.cfg = cfg; cfgCache.mtime = statSync(paths.config).mtimeMs } catch { cfgCache.cfg = cfg }
+}
+
+/** 配置落盘节流：模型级状态变化很频繁，5 秒内合并成一次写，避免写风暴。 */
+let lastSaveAt = 0
+let saveTimer = null
+function persistSoon(cfg) {
+  const now = Date.now()
+  if (now - lastSaveAt > 5000) {
+    lastSaveAt = now
+    persistNow(cfg)
+    return
+  }
+  if (saveTimer) return
+  saveTimer = setTimeout(() => {
+    saveTimer = null
+    lastSaveAt = Date.now()
+    persistNow(cfgCache.cfg ?? cfg)
+  }, 5000)
+  saveTimer.unref?.()
+}
+
+/**
+ * 上游健康度：连续失败会把它排到候选链后面，凭证级失败会写入上游冷却。
+ */
 function bumpHealth(cfg, upstreamId, ok, { cooldownMs = 0 } = {}) {
   const up = cfg.upstreams[upstreamId]
   if (!up) return
@@ -146,7 +190,22 @@ function bumpHealth(cfg, upstreamId, ok, { cooldownMs = 0 } = {}) {
     if (cooldownMs > 0) health.cooldownUntil = Math.max(health.cooldownUntil ?? 0, Date.now() + cooldownMs)
   }
   up.health = health
-  if (ok ? before !== 0 : health.failStreak <= 3) saveConfig(cfg)
+  if (ok ? before !== 0 : health.failStreak <= 3) persistSoon(cfg)
+}
+
+/**
+  const up = cfg.upstreams[upstreamId]
+  if (!up) return
+  const health = { failStreak: 0, lastOkAt: 0, lastFailAt: 0, cooldownUntil: 0, ...(up.health ?? {}) }
+  const before = health.failStreak
+  if (ok) { health.failStreak = 0; health.lastOkAt = Date.now(); health.cooldownUntil = 0 }
+  else {
+    health.failStreak = before + 1
+    health.lastFailAt = Date.now()
+    if (cooldownMs > 0) health.cooldownUntil = Math.max(health.cooldownUntil ?? 0, Date.now() + cooldownMs)
+  }
+  up.health = health
+  if (ok ? before !== 0 : health.failStreak <= 3) persistNow(cfg)
 }
 
 /**
@@ -217,7 +276,7 @@ async function dispatch(cfg, model, body, { signal, needsTools = false, queued =
   for (const candidate of candidates) {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (signal?.aborted) break
-      const live = loadConfig()
+      const live = cfgNow()
       const up = live.upstreams[candidate.upstreamId]
       if (!up || up.enabled === false) break
       const keys = up.keys
@@ -242,10 +301,22 @@ async function dispatch(cfg, model, body, { signal, needsTools = false, queued =
             attempts.push({ provider: candidate.upstreamId, model: candidate.model, status: res.status, ms: Date.now() - started, detail: info.detail.slice(0, 240) })
             const cooling = cooldownFor(res.status, info.retryAfter)
             retryable = shouldRetry(live, res.status)
+            // 模型级冷却：免费上游额度是按模型扣的，只掐死这一个模型，别连累同源其他模型
+            const modelCooldown = modelCooldownFor(res.status, info.retryAfter)
+            if (modelCooldown > 0) {
+              setModelState(up, candidate.model, {
+                ok: false,
+                failCount: (modelStateOf(up, candidate.model).failCount ?? 0) + 1,
+                cooldownUntil: Date.now() + modelCooldown,
+                reason: `HTTP ${res.status}`,
+              })
+            }
             if (key) markKeyFailure(live, candidate.upstreamId, key, { cooldownMs: cooling, reason: `HTTP ${res.status}` })
-            bumpHealth(live, candidate.upstreamId, false, { cooldownMs: res.status === 402 || res.status === 429 ? cooling : 0 })
+            // 上游整体惩罚要轻：只有 401/403（凭证级）才掐上游，429/402 是模型级额度问题
+            const upstreamCooldown = res.status === 401 || res.status === 403 ? cooling : 0
+            bumpHealth(live, candidate.upstreamId, false, { cooldownMs: upstreamCooldown })
             if (res.status === 402 || res.status === 429) lastLimited++
-            log('上游失败', candidate.upstreamId, `${candidate.model} ${res.status}`, info.detail.slice(0, 200))
+            log('上游失败', candidate.upstreamId, `${candidate.model} ${res.status}`, `${modelCooldown ? '模型冷却' + Math.round(modelCooldown / 1000) + 's ' : ''}${info.detail.slice(0, 180)}`)
             if (!retryable) break
             continue
           }
@@ -261,6 +332,11 @@ async function dispatch(cfg, model, body, { signal, needsTools = false, queued =
           }
           if (key) markKeyOk(live, candidate.upstreamId, key)
           bumpHealth(live, candidate.upstreamId, true)
+          // 记下这个模型的实测延迟：下次排序会把它排到前面（越快越优先）
+          setModelState(up, candidate.model, {
+            ok: true, failCount: 0, cooldownUntil: 0,
+            lastMs: Date.now() - started, lastOkAt: Date.now(), reason: '',
+          })
           // 推理模型把预算吃光、正文为空：放大 4 倍预算重放一次（最多 2 次）
           if (!stream && escalations < 2 && reasoningStarved(checked.json)) {
             const current = Number(body.max_tokens) || 2048
@@ -286,14 +362,14 @@ async function dispatch(cfg, model, body, { signal, needsTools = false, queued =
 
   // 全部候选都因限流失败：排队到最早冷却结束再放行一次（客户端侧表现为"稍慢"而不是报错）
   if (!queued && lastLimited > 0 && !signal?.aborted) {
-    const fresh = loadConfig()
+    const fresh = cfgNow()
     const cool = earliestCooldown(fresh, pickCandidates(fresh, model, { needsTools }))
     const waitMs = cool == null ? 0 : cool - Date.now()
     const maxWait = Number(fresh.routing?.queueMaxWaitMs ?? 75000)
     if (waitMs > 0 && waitMs <= maxWait) {
       log('全部来源限流，排队等待', `${Math.round(waitMs / 1000)}s`)
       await sleep(waitMs + 300)
-      if (!signal?.aborted) return dispatch(loadConfig(), model, body, { signal, needsTools, queued: true })
+      if (!signal?.aborted) return dispatch(cfgNow(), model, body, { signal, needsTools, queued: true })
     }
   }
 
@@ -318,7 +394,7 @@ function errorPayload(format, status, error) {
 
 /* ------------------------- OpenAI chat completions ------------------- */
 async function handleChatCompletions(req, res, body) {
-  const cfg = loadConfig()
+  const cfg = cfgNow()
   if (!authorize(req, cfg)) return sendJson(res, 401, errorPayload('openai', 401, { type: 'unauthorized', message: '缺少或错误的 API key（Authorization: Bearer <key>）' }))
   if (!body?.model) return sendJson(res, 400, errorPayload('openai', 400, { type: 'invalid_request_error', message: '缺少 model 字段' }))
   body.messages = body.messages ?? []
@@ -395,7 +471,7 @@ async function handleChatCompletions(req, res, body) {
 
 /* ---------------------------- Anthropic 消息 ------------------------- */
 async function handleMessages(req, res, body) {
-  const cfg = loadConfig()
+  const cfg = cfgNow()
   if (!authorize(req, cfg)) {
     return sendJson(res, 401, { type: 'error', error: { type: 'authentication_error', message: '缺少或错误的 API key（x-api-key 或 Authorization: Bearer）' } })
   }
@@ -456,7 +532,7 @@ async function handleMessages(req, res, body) {
 
 /* ------------------------------ 路由测试 ---------------------------- */
 async function handleTest(body) {
-  const cfg = loadConfig()
+  const cfg = cfgNow()
   const model = body?.model ?? 'auto'
   const probe = {
     model,
@@ -480,7 +556,7 @@ async function handleTest(body) {
 
 /* ------------------------------ 管理 API ---------------------------- */
 async function handleAdmin(req, res, url) {
-  const cfg = loadConfig()
+  const cfg = cfgNow()
   const pathname = url.pathname.replace(/^\/admin\/api/, '') || '/'
   const method = req.method ?? 'GET'
   const loopback = isLoopback(req)
@@ -489,12 +565,28 @@ async function handleAdmin(req, res, url) {
 
   if (method === 'GET' && pathname === '/overview') {
     const models = modelCatalog(cfg)
-    const upstreams = Object.values(cfg.upstreams).map((up) => ({
-      id: up.id, label: up.label, template: up.template, kind: up.kind, free: !!up.free, enabled: up.enabled !== false,
-      keyCount: up.keys.length, readyKeys: up.keys.filter((k) => !(typeof k === 'object' && k.cooldownUntil > Date.now())).length,
-      auth: up.auth, baseURL: up.baseURL, modelCount: up.models.length, discoveredAt: up.discoveredAt,
-      models: up.models.slice(0, 200),
-    }))
+    const upstreams = Object.values(cfg.upstreams).map((up) => {
+      const now = Date.now()
+      const states = up.modelState ?? {}
+      const cooling = (up.models ?? []).filter((m) => (states[m.id]?.cooldownUntil ?? 0) > now)
+      const ok = (up.models ?? []).filter((m) => states[m.id]?.ok === true)
+      return {
+        id: up.id, label: up.label, template: up.template, kind: up.kind, free: !!up.free, enabled: up.enabled !== false,
+        tier: up.tier ?? null,
+        keyCount: up.keys.length, readyKeys: up.keys.filter((k) => !(typeof k === 'object' && k.cooldownUntil > now)).length,
+        auth: up.auth, baseURL: up.baseURL, modelCount: up.models.length, discoveredAt: up.discoveredAt,
+        coolingCount: cooling.length,
+        okCount: ok.length,
+        cooling: cooling.slice(0, 6).map((m) => ({ id: m.id, until: states[m.id].cooldownUntil, reason: states[m.id].reason ?? '' })),
+        models: up.models.slice(0, 200).map((m) => ({
+          id: m.id,
+          ok: states[m.id]?.ok ?? null,
+          lastMs: states[m.id]?.lastMs ?? 0,
+          cooling: (states[m.id]?.cooldownUntil ?? 0) > now,
+          until: states[m.id]?.cooldownUntil ?? 0,
+        })),
+      }
+    })
     return sendJson(res, 200, {
       version: VERSION,
       home: paths.home,
@@ -529,14 +621,14 @@ async function handleAdmin(req, res, url) {
       keys: Array.isArray(patch.keys) ? patch.keys : base.keys,
       models: Array.isArray(patch.models) ? patch.models : base.models,
     }
-    saveConfig(cfg)
+    persistNow(cfg)
     return sendJson(res, 200, { ok: true, upstream: id, enabled: cfg.upstreams[id].enabled !== false })
   }
 
   if (method === 'POST' && pathname === '/upstream/delete') {
     const body = await readBody(req)
     if (cfg.upstreams[body.id]) delete cfg.upstreams[body.id]
-    saveConfig(cfg)
+    persistNow(cfg)
     return sendJson(res, 200, { ok: true })
   }
 
@@ -553,7 +645,7 @@ async function handleAdmin(req, res, url) {
       if (existing.has(value)) continue
       up.keys.push({ value, label: body.label ?? null, addedAt: Date.now(), failCount: 0, cooldownUntil: 0 })
     }
-    saveConfig(cfg)
+    persistNow(cfg)
     return sendJson(res, 200, { ok: true, added: cleaned.length, total: up.keys.length })
   }
 
@@ -562,7 +654,7 @@ async function handleAdmin(req, res, url) {
     const up = cfg.upstreams[body.upstream]
     if (!up) return sendJson(res, 404, { error: '没有该上游' })
     up.keys = up.keys.filter((k) => keyValue(k) !== String(body.value ?? ''))
-    saveConfig(cfg)
+    persistNow(cfg)
     return sendJson(res, 200, { ok: true, total: up.keys.length })
   }
 
@@ -571,7 +663,7 @@ async function handleAdmin(req, res, url) {
     const up = cfg.upstreams[body.upstream]
     if (!up) return sendJson(res, 404, { error: '没有该上游' })
     up.keys = up.keys.map((k) => (typeof k === 'object' ? { ...k, cooldownUntil: 0, failCount: 0 } : k))
-    saveConfig(cfg)
+    persistNow(cfg)
     return sendJson(res, 200, { ok: true })
   }
 
@@ -589,7 +681,7 @@ async function handleAdmin(req, res, url) {
         up.discoveredAt = Date.now()
       }
     }
-    saveConfig(cfg)
+    persistNow(cfg)
     return sendJson(res, 200, { ok: true, results })
   }
 
@@ -598,7 +690,7 @@ async function handleAdmin(req, res, url) {
     const name = String(body.name ?? '').trim()
     if (!name) return sendJson(res, 400, { error: '缺少 name' })
     cfg.aliases[name] = (body.targets ?? []).map((t) => String(t).trim()).filter(Boolean)
-    saveConfig(cfg)
+    persistNow(cfg)
     return sendJson(res, 200, { ok: true, alias: name, targets: cfg.aliases[name] })
   }
 
@@ -612,7 +704,7 @@ async function handleAdmin(req, res, url) {
 
   if (method === 'POST' && pathname === '/clientkey/rotate') {
     cfg.clientKeys = [newClientKey(), ...cfg.clientKeys.slice(1)]
-    saveConfig(cfg)
+    persistNow(cfg)
     return sendJson(res, 200, { ok: true, clientKey: cfg.clientKeys[0] })
   }
 
@@ -622,7 +714,7 @@ async function handleAdmin(req, res, url) {
     if (body.host) cfg.host = String(body.host)
     if (body.port) cfg.port = Number(body.port)
     if (body.routing) cfg.routing = { ...cfg.routing, ...body.routing }
-    saveConfig(cfg)
+    persistNow(cfg)
     return sendJson(res, 200, { ok: true, note: 'host/port 变更需重启网关生效' })
   }
 
@@ -665,13 +757,13 @@ export function createQaiServer({ config } = {}) {
       if (url.pathname.startsWith('/admin/api')) return await handleAdmin(req, res, url)
 
       if (url.pathname === '/v1/models' && req.method === 'GET') {
-        const live = loadConfig()
+        const live = cfgNow()
         if (!authorize(req, live)) return sendJson(res, 401, errorPayload('openai', 401, { type: 'unauthorized', message: '缺少或错误的 API key' }))
         return sendJson(res, 200, { object: 'list', data: modelCatalog(live) })
       }
       if (url.pathname.startsWith('/v1/models/') && req.method === 'GET') {
         const id = decodeURIComponent(url.pathname.slice('/v1/models/'.length))
-        const live = loadConfig()
+        const live = cfgNow()
         const found = modelCatalog(live).find((m) => m.id === id)
         if (!found) return sendJson(res, 404, errorPayload('openai', 404, { type: 'not_found', message: `没有模型 ${id}` }))
         return sendJson(res, 200, found)
@@ -732,9 +824,23 @@ export async function startQaiServer(opts = {}) {
     server.listen(Number(opts.port ?? cfg.port), opts.host ?? cfg.host, () => resolve())
   })
   cfg.stats = { ...(cfg.stats ?? {}), startedAt: Date.now() }
-  saveConfig(cfg)
+  persistNow(cfg)
   const addr = server.address()
   const url = `http://${cfg.host === '0.0.0.0' ? '127.0.0.1' : cfg.host}:${addr.port}`
+
+  // 额度再生守护：后台把冷却到期的模型重新试活，全程无需人工
+  let reviver = null
+  if (cfg.routing?.reviver !== false) {
+    const { createQuotaReviver } = await import('./reviver.mjs')
+    reviver = createQuotaReviver({
+      intervalMs: Number(cfg.routing?.reviverIntervalMs ?? 60000),
+      batch: Number(cfg.routing?.reviverBatch ?? 6),
+      timeoutMs: Number(cfg.routing?.reviverTimeoutMs ?? 20000),
+    })
+    reviver.start()
+    server.on('close', () => reviver.stop())
+  }
+
   log(`QuchenAI-API v${VERSION} 已启动 ${url}`, `面板 ${url}/`)
-  return { server, url, config: cfg }
+  return { server, url, config: cfg, reviver }
 }
