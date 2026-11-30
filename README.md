@@ -54,6 +54,8 @@ node bin/qai.mjs install-plugin            # 把 dsh-quchenai 装进 profile
 
 ## 3. 接任意客户端
 
+**对外只有一个模型名：`QuChen-v1.1-pro`。** 内部有 30+ 个免费模型，客户端不用管。
+
 ```bash
 # OpenAI SDK / Cline / Roo / Continue / ChatBox / Cherry Studio / LobeChat
 OPENAI_BASE_URL=http://127.0.0.1:8787/v1
@@ -68,14 +70,32 @@ ANTHROPIC_AUTH_TOKEN=<同一个 key>
 curl http://127.0.0.1:8787/v1/chat/completions \
   -H "Authorization: Bearer $KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"qai-auto","messages":[{"role":"user","content":"你好"}]}'
+  -d '{"model":"QuChen-v1.1-pro","messages":[{"role":"user","content":"你好"}]}'
 ```
 
-模型名两种写法：
+### 门面模型怎么选路
 
-- `qai-auto`：网关按健康度自动挑当前最可用的上游（推荐给 DSH/客户端默认用）
-- `上游/模型`：锁定来源，例如 `pollinations/openai-fast`、`openrouter/deepseek/deepseek-chat:free`
-- 别名：`deepseek-v4.1-flash`、`deepseek-flash`、`deepseek` —— 请求别名即按候选链自动容错
+`QuChen-v1.1-pro` 请求进来后，网关按以下优先级挑内部模型：
+
+1. **首选 `deepseek-v4.1-flash`**（正则命中 `deepseek-v4.1-flash` / `DeepSeek-V4.1-Flash`）
+2. 其次 `deepseek-v4-flash` → `deepseek-v4-pro` → `deepseek`
+3. 再次质量档：`nemotron-3-ultra`（550B）→ `particle-1` → `gpt-oss-120b` → `qwen3.5-397` → `llama-3.3-70b`
+4. 最后才轮 `nemotron-3.5-super`
+5. **明确降智的模型（lfm/1.7b/nano/mini/lite/lightning）只在全池皆不可用时才用**
+
+改首选顺序：`config.json` 的 `facade.preferred`（正则数组，越前越优先）；`facade.avoid` 是降智名单。
+
+### 统一记忆：换模型不失忆、不串窗
+
+网关**不存任何对话内容**（对话历史始终由客户端带来带走），只存「会话键 → 模型绑定」这一张路由表。三层保障：
+
+| 机制 | 作用 |
+| --- | --- |
+| **历史归一化** | 转给下一个模型前，剥掉上一个模型的私有字段（`reasoning_content` / `signature` / `thinking` / `cache_control` 等）。否则新模型会读岔或直接 400 |
+| **会话粘性** | 同一段对话尽量绑在同一个模型，只有它不可用才换；换完立刻重绑。绑定 30 分钟过期，最多 200 条 LRU |
+| **上下文守卫** | 历史超过模型窗口 80% 时跳过窗口太小的候选，避免被上游截断而"失忆" |
+
+**多窗口隔离**：会话键取 `x-qai-session` / `x-session-id` 头（推荐），没给则用「系统提示前 120 字 + 首条用户消息前 200 字」指纹。不同窗口不同键 → 各自独立绑定，互不干扰；即便两个窗口首句完全相同，网关也没有共享内容可串（它压根不存内容）。
 
 ## 4. 加免费额度（关键一步）
 
