@@ -93,7 +93,7 @@ node bin/qai.mjs discover --id openrouter
 
 | 上游 | 免 key | 说明 |
 | --- | --- | --- |
-| `ark-plan` | 订阅凭证 | ⭐ 火山方舟 `/api/plan/v3`，18 个模型，流式/工具/长输出全支持 |
+| `ark-plan` | 需你自备凭证 | 火山方舟 `/api/plan/v3`。**默认不启用**：这是你自己的付费套餐，有额度限制，网关不会自动使用 |
 | `kilo` | ✅ 匿名 | ⭐ 464 个模型中 11 个 `:free` 可跑 |
 | `ovh` | ✅ 匿名 | ⭐ 33 个模型中 16 个可跑，有 IP 限速 |
 | `pollinations` | ✅ 匿名 | 匿名档仅 1 个模型、约 45 秒 1 次/IP；**填 key 后放开限流** |
@@ -125,8 +125,7 @@ node tests/scan-upstreams.mjs --chat   # 广谱探测 40+ 端点
 
 | 来源 | 类型 | 实测结果 | 结论 |
 | --- | --- | --- | --- |
-| **火山方舟 `/api/plan/v3`** | 订阅凭证 | **18/18 模型可用**，流式/工具调用/2000token 长输出全通过 | ⭐ 主力通道，含 `deepseek-v4.1-flash` |
-| **Kilo 免费网关** | 匿名免 key | 464 个模型中 **11 个 `:free` 可跑** | ⭐ 免 key 主力兜底 |
+| **Kilo 免费网关** | 匿名免 key | 464 个模型中 **11 个 `:free` 可跑** | ⭐ 主力通道，2-5s |
 | **OVH AI Endpoints** | 匿名免 key | 33 个模型中 **16 个可跑**，400-600ms | ⭐ 免 key，有 IP 限速，冷却后恢复 |
 | `text.pollinations.ai` | 匿名免 key | 仅 `openai-fast`，约 45 秒 1 次/IP | 保底 |
 | `models.github.ai` | PAT | 本机出口被中间设备拦成 `text/plain OK` | 网关识别为假成功自动跳过 |
@@ -134,12 +133,20 @@ node tests/scan-upstreams.mjs --chat   # 广谱探测 40+ 端点
 | openrouter / llm7 / airforce / navy / bazaarlink / opencode_zen | key | 401/402/429（无 key 或额度耗尽） | 加 key 后可用 |
 | 各厂商官方端点（deepseek/mistral/gemini/xai/…） | key | 401/超时 | 加 key 后可用 |
 
-**关键发现：火山方舟的 `/api/plan/v3` 与 `/api/v3` 是两套权限。**
-同一把 `ark-` 凭证打 `/api/v3` 返回 401，打 `/api/plan/v3` 却能跑 18 个模型 —— 说明它是 agent-plan 订阅凭证，
-网关按这个端点接进去，等于免费拿到了 DeepSeek V4.1 Flash / V4 Pro / 豆包全家桶 / Kimi K3 / GLM 5.3。
+### 一条硬规则：你自己的付费凭证不进网关
 
-本项目的定位：**把你手上所有免费额度与匿名入口榨干，池化成一条不中断的通道**。
-多个来源 + 每个来源多把 key + 本机模型 = 实际上感知不到限额。
+**网关不读取、不复制、不路由你的付费订阅凭证。** 具体做法：
+
+- `scripts/bootstrap-upstreams.mjs` **不读** `~/.dsh/.credentials.yaml`，只装配匿名源
+- `tests/harvest-keys.mjs` 整份跳过凭据库，并丢弃 `ark-` / `sk-ant-` / `github_pat_` 开头的 key
+- 默认配置里没有任何上游带 key（`keys` 全空）
+- `ark-plan` 等「自有凭证」模板保留，但**默认不启用**、不参与别名、需你手动粘 key 才会用
+- 想接自己的付费 key 时：面板手动粘贴，或 `qai add-key <上游> <key>`
+
+理由很直白：付费套餐有额度，拿它当免费池跑会把额度烧光，得不偿失。
+
+本项目的定位：**把公开的匿名入口与免费额度榨干，池化成一条不中断的通道**。
+多个免费来源 + 每个来源多个免费 key + 本机模型 = 实际上感知不到限额。
 
 ## 5. DSH 插件（dsh-quchenai）
 
@@ -205,7 +212,7 @@ node tests/scan-upstreams.mjs --chat   # 广谱探测 40+ 端点
 ```
 QuchenAI-API/
 ├─ bin/qai.mjs          CLI 入口（serve/status/models/test/apply/add-key/discover/probe/install-plugin/selftest）
-├─ src/core.mjs         配置、路径、上游模板（含 ark-plan/kilo/ovh）、密钥池、用量
+├─ src/core.mjs         配置、路径、上游模板（匿名源 + 自有凭证模板）、密钥池、用量
 ├─ src/gateway.mjs      模型发现、候选路由、上游调用、推理预算判定
 ├─ src/probe.mjs        逐个模型真实探测，筛出当前可跑的免费模型
 ├─ src/anthropic.mjs    Anthropic ⇄ OpenAI 协议转换（含 SSE）
@@ -229,28 +236,27 @@ node bin/qai.mjs selftest          # 临时端口跑通 health/models/chat
 node tests/protocol.test.mjs       # 真实上游：流式、工具调用、Anthropic 双协议
 node tests/failover.test.mjs       # 假上游矩阵：429/500/假成功、key 冷却、排队放行
 node tests/dsh-config.test.mjs     # 用 DSH 官方 schema 校验写入的 provider 段
-node tests/acceptance.mjs          # 全量验收：15 别名 + 39 模型 + 5 协议
-node tests/ark-capability.mjs      # 火山方舟端点：流式/工具/多轮/长输出
+node tests/acceptance.mjs          # 全量验收：14 别名 + 26 免费模型 + 5 协议
 ```
 
 最近一次全量验收（2026-11-30）：
 
 | 组 | 结果 |
 | --- | --- |
-| 别名（客户端实际请求的名字） | **15/15 通过**，最慢 19.4s（glm） |
-| 火山方舟套餐端点 | **18/18 通过** |
+| 别名（客户端实际请求的名字） | **14/14 通过**，最慢 5.0s |
 | Kilo 匿名免费 | **11/11 通过** |
 | OVH 匿名免费 | 全部通过（探测期触发 IP 限速，冷却后恢复） |
 | 双协议/流式/工具/预算自愈 | **5/5 通过** |
 | 故障转移 | **7/7 通过** |
-| DSH provider 段 schema | 通过，84 个模型条目 |
+| DSH provider 段 schema | 通过，40 个模型条目，**0 个来自付费凭证** |
 
 ## 10. 数据与安全
 
-- 全部状态在 `~/.dsh/quchenai/`：`config.json`（含 key，明文，勿外传）、`usage.jsonl`、`qai.log`、`backup/`
+- 全部状态在 `~/.dsh/quchenai/`：`config.json`、`usage.jsonl`、`qai.log`、`backup/`
+- **默认配置里没有任何上游带 key**；你手动加进去的 key 只存本机明文，勿外传
 - 网关默认只监听 `127.0.0.1`；改成 `0.0.0.0` 对外暴露前请先设置 `requireKey: true`
 - 写入 DSH 前自动备份；`cordis.patch.yml` 只增改 `quchenai` 段，不动其他 provider
-- 上游 key 只存本机，不外发；面板里可一键轮换 client key
+- 面板里可一键轮换 client key
 
 ## License
 
