@@ -5,8 +5,10 @@
  * 策略：
  *   - 每 intervalMs 扫一遍冷却已到期的模型（不是所有模型，省流量）
  *   - 每组最多 batch 个，避免把上游打出限流
+ *   - **按上游退避**：同一上游连续 429 达到 2 次就整轮跳过它，
+ *     并暂停 10 分钟。否则守护自己的探测会不断刷新上游的限速窗口，
+ *     让本该恢复的来源永远恢复不了（实测踩过的坑）
  *   - 成功 → 解除冷却、记录 lastMs；失败 → 按错误类型再延冷却
- *   - 另外低频「补探」：对上游列表里出现过但池里没有的模型做一次机会性试探
  */
 import { loadConfig, saveConfig, log } from '../src/core.mjs'
 import { callUpstream, modelCooldownFor, modelStateOf, setModelState } from '../src/gateway.mjs'
@@ -15,6 +17,17 @@ const PROBE_BODY = {
   messages: [{ role: 'user', content: '只回复两个字：成功' }],
   max_tokens: 200,
   stream: false,
+}
+
+/** 单上游连续限流阈值与暂停时长。 */
+const LIMIT_STREAK_LIMIT = 2
+const UPSTREAM_PAUSE_MS = 10 * 60 * 1000
+
+/** 把某上游标为「再生探测暂停」，并落盘。 */
+function pauseAndSkip(cfg, up, upId, count) {
+  up.health = { failStreak: 0, lastOkAt: 0, lastFailAt: 0, cooldownUntil: 0, ...(up.health ?? {}), reviverPauseUntil: Date.now() + UPSTREAM_PAUSE_MS }
+  saveConfig(cfg)
+  log('再生退避', `${upId} 连续 ${count} 次限流，暂停探测 ${UPSTREAM_PAUSE_MS / 60000} 分钟`)
 }
 
 /** 对单个 (上游, 模型) 做一次真实调用。 */
@@ -79,18 +92,33 @@ export function createQuotaReviver({ intervalMs = 60000, batch = 6, timeoutMs = 
       }
       const work = [...due.slice(0, batch), ...untried.slice(0, Math.max(0, batch - due.length))]
 
+      // 每轮内的上游限流计数
+      const streak = {}
+      const logged = {}
+      // 本轮开始前的暂停快照：只认这些。本轮里新写的暂停是给下一轮用的，
+      // 否则一个模型限流会把同源其它还能用的模型一起饿死（实测踩过的坑）。
+      const pausedAtStart = {}
+      for (const [upId, up] of Object.entries(cfg.upstreams)) {
+        if ((up.health?.reviverPauseUntil ?? 0) > now) pausedAtStart[upId] = true
+      }
+      const paused = (upId) => pausedAtStart[upId] === true
+
       for (const item of work) {
         const live = loadConfig()
         const up = live.upstreams[item.upId]
         if (!up || up.enabled === false) continue
+        if (paused(item.upId)) continue
         const r = await tryOne(live, item.upId, item.modelId, timeoutMs)
         if (r.skipped) continue
         if (r.ok) {
           setModelState(up, item.modelId, { ok: true, failCount: 0, cooldownUntil: 0, lastOkAt: Date.now(), reason: '' })
+          up.health = { failStreak: 0, lastOkAt: Date.now(), cooldownUntil: 0, reviverPauseUntil: 0, lastFailAt: 0 }
           saveConfig(live)
           stats.revivals++
           log('额度再生', `${item.upId}/${item.modelId} 已恢复`)
         } else {
+          const limited = r.status === 402 || r.status === 429
+          streak[item.upId] = limited ? (streak[item.upId] ?? 0) + 1 : 0
           const cool = r.soft ? 6 * 60 * 1000 : modelCooldownFor(r.status, r.retryAfter) || 10 * 60 * 1000
           setModelState(up, item.modelId, {
             ok: false,
@@ -98,6 +126,15 @@ export function createQuotaReviver({ intervalMs = 60000, batch = 6, timeoutMs = 
             cooldownUntil: Date.now() + cool,
             reason: `恢复探测失败 HTTP ${r.status ?? 0}`,
           })
+          // 同一上游连续限流 → 给「下一轮」打暂停标记，但本轮仍继续试它的其它模型：
+          // 限流常常只发生在个别模型上，跳过整轮会把同源还能用的模型白白饿死。
+          if (streak[item.upId] >= LIMIT_STREAK_LIMIT) {
+            up.health = { failStreak: 0, lastOkAt: 0, lastFailAt: 0, cooldownUntil: 0, ...(up.health ?? {}), reviverPauseUntil: Date.now() + UPSTREAM_PAUSE_MS }
+            if (!logged[item.upId]) {
+              logged[item.upId] = true
+              log('再生退避', `${item.upId} 连续 ${streak[item.upId]} 次限流，下一轮暂停探测 ${UPSTREAM_PAUSE_MS / 60000} 分钟`)
+            }
+          }
           saveConfig(live)
           stats.stillDead++
         }
