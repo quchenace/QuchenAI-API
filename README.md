@@ -1,0 +1,202 @@
+# QuchenAI-API
+
+本机 **OpenAI / Anthropic 双协议模型网关**，配一个 **DeepSeek Harness（DSH）插件**。
+目标很直接：把「免费额度」「匿名可用」「本机模型」「你已有的 key」全部池化成一条不中断的模型通道，
+让 DSH 和任何 OpenAI 兼容客户端**一键接入、不限量地跑**。
+
+- 零依赖：只用 Node 内置模块（`node:http` / `node:fs` / `fetch`），不需要 npm install
+- 一套配置，两种协议：`/v1/chat/completions`（OpenAI）+ `/v1/messages`（Anthropic，含 SSE）
+- 上游池化：一个别名 → 一条候选链，失败即换、限流即冷却、全部限流就排队等，而不是报错给客户端
+- 开箱可用：默认匿名 Pollinations 直接能跑；导入 key 后自动模型发现
+- 一键写 DSH：`cordis.patch.yml` 的 `llm-pi-ai` provider 段 + `.env`，重启即出现在模型选择器
+- 插件自带 `qai_*` 工具：模型能自己查状态、测速、加 key、改路由、写配置、拉起网关
+
+---
+
+## 1. 快速开始
+
+```bash
+# 前台启动（Ctrl+C 退出）
+node bin/qai.mjs serve
+
+# 后台启动
+node bin/qai.mjs serve --detach
+
+# 看状态 / 模型 / 停止
+node bin/qai.mjs status
+node bin/qai.mjs models
+node bin/qai.mjs stop
+```
+
+启动后：
+
+- 管理面板：<http://127.0.0.1:8787/>
+- 健康检查：`GET http://127.0.0.1:8787/health`
+- OpenAI 兼容：`http://127.0.0.1:8787/v1`
+- Anthropic 兼容：`http://127.0.0.1:8787`（`/v1/messages`）
+
+第一次运行会在 `~/.dsh/quchenai/` 生成 `config.json`（含自动生成的 client key）。
+本机回环访问免鉴权，方便本地客户端；外部访问需要 `Authorization: Bearer <clientKey>`。
+
+## 2. 一键接入 DSH
+
+```bash
+node bin/qai.mjs apply --targets dsh       # 写 provider 段 + .env
+node bin/qai.mjs install-plugin            # 把 dsh-quchenai 装进 profile
+```
+
+- `apply` 会：
+  1. 在 `~/.dsh/profiles/<profile>/cordis.patch.yml` 的 `llm-pi-ai.providers` 下写入 `quchenai` 段（保留你原有的 `gateway` 等其他上游，写入前自动备份到 `~/.dsh/quchenai/backup/`）；
+  2. 在 `~/.dsh/.env` 写入 `QUCHENAI_API_KEY` / `QUCHENAI_BASE_URL`；
+  3. 生成 `~/.dsh/quchenai/接入指南.md`。
+- `install-plugin` 会把 `dsh-quchenai` 以 junction 链进 profile 的 `node_modules`，并加进 `package.json` 的 `dsh.profile.bundles`。
+- **重启 DSH 后**，模型选择器里就会出现 `QuchenAI 免费网关` 下的模型。
+
+## 3. 接任意客户端
+
+```bash
+# OpenAI SDK / Cline / Roo / Continue / ChatBox / Cherry Studio / LobeChat
+OPENAI_BASE_URL=http://127.0.0.1:8787/v1
+OPENAI_API_KEY=<面板里的 client key>
+
+# Claude Code 等 Anthropic 协议客户端
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787
+ANTHROPIC_AUTH_TOKEN=<同一个 key>
+```
+
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qai-auto","messages":[{"role":"user","content":"你好"}]}'
+```
+
+模型名两种写法：
+
+- `qai-auto`：网关按健康度自动挑当前最可用的上游（推荐给 DSH/客户端默认用）
+- `上游/模型`：锁定来源，例如 `pollinations/openai-fast`、`openrouter/deepseek/deepseek-chat:free`
+- 别名：`deepseek-v4.1-flash`、`deepseek-flash`、`deepseek` —— 请求别名即按候选链自动容错
+
+## 4. 加免费额度（关键一步）
+
+面板 → 「上游与密钥池」→ 选来源 → 粘贴 key（支持一行一个批量导入）→ 自动模型发现 → 测速。
+
+也可以用命令行 / 让模型自己调工具：
+
+```bash
+node bin/qai.mjs add-key openrouter <key1> <key2>
+node bin/qai.mjs enable openrouter
+node bin/qai.mjs discover --id openrouter
+```
+
+内置来源模板（`src/core.mjs` 的 `TEMPLATES`）：
+
+| 上游 | 免 key | 说明 |
+| --- | --- | --- |
+| `pollinations` | ✅ 匿名 | 匿名档仅 1 个模型、约 45 秒 1 次/IP；**填 key 后放开限流** |
+| `ollama` / `lmstudio` | ✅ | 本机模型，真正不限量，离线可用 |
+| `openrouter` | 需 key | `:free` 结尾模型免费 |
+| `groq` / `cerebras` / `nvidia` / `mistral` / `together` / `gemini` | 需 key | 每日/每月免费额度 |
+| `github` | 需 key | PAT 当 key，GitHub Models 免费额度 |
+| `deepseek` / `anthropic` | 需 key | 付费，做质量兜底 |
+| `cloudflare` | 需 key | Workers AI 每天免费额度（把 `ACCOUNT_ID` 换掉） |
+
+**不限量的真实来源是「多源 + 多 key + 本机模型」叠加**：网关会把这些池成一条链，
+单个来源限流时自动换下一个；全部限流时按最早冷却时间排队放行（默认最多等 75 秒），
+客户端只会觉得"慢"，不会收到 429。
+
+## 5. DSH 插件（dsh-quchenai）
+
+插件只做编排，不复制网关逻辑（全部动作走本机管理接口）：
+
+- 启动时自动拉起网关（找不到进程就 spawn `bin/qai.mjs serve`），并把 client key 注入 `QUCHENAI_API_KEY`
+- 心跳巡检（默认 60s），网关掉线自动重启
+- 注册工具：
+
+| 工具 | 作用 |
+| --- | --- |
+| `qai_status` | 网关状态、上游健康、key 池、累计用量 |
+| `qai_models` | 列出可请求模型（含别名），支持关键词过滤 |
+| `qai_test` | 真实打一次模型，返回延迟与样例 |
+| `qai_add_key` | 给某上游批量导入 key（导入后自动模型发现） |
+| `qai_route` | 设置别名 → 候选链 |
+| `qai_apply` | 写 DSH provider 段 + `.env`（可选生成接入指南） |
+| `qai_enable` | 启用/停用上游 |
+
+插件配置（`dsh-quchenai/cordis.patch.yml`）：
+
+```yaml
+- insert:
+    - id: quchenai
+      name: dsh-quchenai
+      config:
+        port: 8787
+        autostart: true      # 未运行则拉起网关
+        injectEnv: true      # 注入 QUCHENAI_API_KEY
+        heartbeatMs: 60000   # 0 关闭心跳
+        gatewayEntry: ''     # 留空自动找 bin/qai.mjs
+```
+
+## 6. 路由与容错机制
+
+一次请求的决策顺序（`src/gateway.mjs` + `src/server.mjs`）：
+
+1. **候选链构建**：显式 `上游/模型` → 别名表 → 模型 id 精确命中 → `qai-auto`（按 免费/有 key/模型数/健康度/工具支持 打分排序）；`qai-auto` 时同一上游最多取 6 个模型入链，一个模型限流不代表同源其他模型也限流。
+2. **key 池轮换**：同一上游多个 key 依次尝试；429/402 按 `retry-after` 冷却该 key，401/403 冷却 6 小时；冷却中的 key 直接跳过，不硬打限流。
+3. **上游健康度**：连续失败降权，排到候选链后面；成功即清零。
+4. **重试策略**：408/409/425/429/5xx 视为可重试；同候选最多再试一次（带 900ms 退避）。
+5. **排队放行**：全部候选都因限流失败时，等最早冷却结束（≤75s）再重放一次，避免客户端收到错误。
+6. **可观测**：每条请求记录 `~/.dsh/quchenai/usage.jsonl`，响应头带 `x-qai-provider` / `x-qai-model` 便于定位。
+
+## 7. 端点
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/health` | 健康检查 |
+| GET | `/v1/models` | 模型列表（含别名、就绪状态） |
+| GET | `/v1/models/{id}` | 单个模型 |
+| POST | `/v1/chat/completions` | OpenAI chat，支持 `stream` 原样透传 SSE 与工具调用 |
+| POST | `/v1/messages` | Anthropic Messages（流式/非流式、tool_use/tool_result 双向转换） |
+| POST | `/v1/messages/count_tokens` | 估算 token |
+| POST | `/v1/responses` | 最小 Responses API 兼容层 |
+| GET/POST | `/admin/api/*` | 面板与管理接口（overview/config/upstream/key/discover/alias/test/apply/settings） |
+
+## 8. 目录结构
+
+```
+QuchenAI-API/
+├─ bin/qai.mjs          CLI 入口（serve/status/models/test/apply/add-key/discover/install-plugin/selftest）
+├─ src/core.mjs         配置、路径、上游模板、密钥池、用量
+├─ src/gateway.mjs      模型发现、候选路由、上游调用
+├─ src/anthropic.mjs    Anthropic ⇄ OpenAI 协议转换（含 SSE）
+├─ src/server.mjs       HTTP 服务、管理 API、调度与容错
+├─ src/apply.mjs        一键写 DSH / 环境变量 / 接入指南
+├─ src/install.mjs      插件安装（junction + bundles）
+├─ web/index.html       管理面板（单文件，无构建）
+└─ tests/               协议、故障转移、DSH 配置校验
+
+dsh-quchenai/           DSH 插件包
+├─ index.js             自动拉起 + 心跳 + qai_* 工具
+├─ cordis.patch.yml     bundle patch
+└─ package.json
+```
+
+## 9. 自检
+
+```bash
+node bin/qai.mjs selftest          # 临时端口跑通 health/models/chat
+node tests/protocol.test.mjs       # 真实上游：流式、工具调用、Anthropic 双协议
+node tests/failover.test.mjs       # 假上游矩阵：429/500 故障转移、key 冷却、排队放行
+node tests/dsh-config.test.mjs     # 用 DSH 官方 schema 校验写入的 provider 段
+```
+
+## 10. 数据与安全
+
+- 全部状态在 `~/.dsh/quchenai/`：`config.json`（含 key，明文，勿外传）、`usage.jsonl`、`qai.log`、`backup/`
+- 网关默认只监听 `127.0.0.1`；改成 `0.0.0.0` 对外暴露前请先设置 `requireKey: true`
+- 写入 DSH 前自动备份；`cordis.patch.yml` 只增改 `quchenai` 段，不动其他 provider
+- 上游 key 只存本机，不外发；面板里可一键轮换 client key
+
+## License
+
+MIT

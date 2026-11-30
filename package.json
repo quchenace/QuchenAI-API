@@ -1,0 +1,36 @@
+{
+  "name": "quchenai-api",
+  "version": "1.0.0",
+  "private": false,
+  "description": "QuchenAI-API：本机 OpenAI/Anthropic 兼容模型网关。聚合免费与自带额度上游，一键接入 DSH 及任意 OpenAI 兼容客户端。",
+  "type": "module",
+  "main": "src/server.mjs",
+  "bin": {
+    "qai": "bin/qai.mjs"
+  },
+  "exports": {
+    ".": "./src/server.mjs",
+    "./server": "./src/server.mjs",
+    "./apply": "./src/apply.mjs",
+    "./catalog": "./src/catalog.mjs",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node bin/qai.mjs serve",
+    "serve": "node bin/qai.mjs serve",
+    "status": "node bin/qai.mjs status",
+    "test:smoke": "node bin/qai.mjs selftest"
+  },
+  "keywords": [
+    "openai-compatible",
+    "gateway",
+    "llm",
+    "deepseek",
+    "dsh-plugin",
+    "free-models"
+  ],
+  "license": "MIT"
+}

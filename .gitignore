@@ -1,0 +1,10 @@
+node_modules/
+.DS_Store
+*.log
+*.pid
+docs/dump-config.txt
+docs/cordis.patch.yml.before-qai
+docs/dotenv.before-qai
+*.bak
+.env
+config.json

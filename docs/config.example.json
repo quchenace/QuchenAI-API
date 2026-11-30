@@ -1,0 +1,76 @@
+{
+  "_comment": "示例配置。真实配置在 ~/.dsh/quchenai/config.json，首次启动自动生成；这里是字段说明与最小可用模板（把 KEY_... 换成你自己的）。",
+  "version": 2,
+  "host": "127.0.0.1",
+  "port": 8787,
+  "requireKey": true,
+  "clientKeys": ["qai-REPLACE_WITH_GENERATED_KEY"],
+  "routing": {
+    "maxAttempts": 8,
+    "cooldownSeconds": 90,
+    "queueMaxWaitMs": 75000,
+    "upstreamTimeoutMs": 180000,
+    "retryOn": [408, 409, 425, 429, 500, 502, 503, 504, 529]
+  },
+  "upstreams": {
+    "pollinations": {
+      "id": "pollinations",
+      "label": "Pollinations（匿名/免费）",
+      "kind": "openai",
+      "template": "pollinations",
+      "baseURL": "https://text.pollinations.ai/openai",
+      "modelsURL": "https://text.pollinations.ai/models",
+      "auth": "none",
+      "headers": {},
+      "free": true,
+      "enabled": true,
+      "keys": ["REPLACE_WITH_POLLINATIONS_KEY_OR_EMPTY"],
+      "models": [
+        { "id": "openai-fast", "name": "Pollinations openai-fast", "contextWindow": 131072, "maxTokens": 8192 }
+      ]
+    },
+    "openrouter": {
+      "id": "openrouter",
+      "label": "OpenRouter（免费模型池）",
+      "kind": "openai",
+      "template": "openrouter",
+      "baseURL": "https://openrouter.ai/api/v1",
+      "modelsURL": "https://openrouter.ai/api/v1/models",
+      "auth": "bearer",
+      "headers": { "HTTP-Referer": "http://127.0.0.1", "X-Title": "QuchenAI-API" },
+      "free": true,
+      "enabled": true,
+      "keys": [{ "value": "KEY_OPENROUTER_1", "failCount": 0, "cooldownUntil": 0 }],
+      "models": [
+        { "id": "deepseek/deepseek-chat:free", "name": "DeepSeek Chat (free)", "contextWindow": 131072, "maxTokens": 8192 }
+      ]
+    },
+    "ollama": {
+      "id": "ollama",
+      "label": "本机 Ollama",
+      "kind": "openai",
+      "template": "ollama",
+      "baseURL": "http://127.0.0.1:11434/v1",
+      "modelsURL": "http://127.0.0.1:11434/v1/models",
+      "auth": "none",
+      "headers": {},
+      "free": true,
+      "enabled": true,
+      "keys": [],
+      "models": [
+        { "id": "qwen2.5:7b", "name": "Ollama qwen2.5:7b", "contextWindow": 32768, "maxTokens": 8192 }
+      ]
+    }
+  },
+  "aliases": {
+    "qai-auto": ["auto"],
+    "auto": ["auto"],
+    "deepseek-v4.1-flash": ["pollinations/openai-fast", "openrouter/deepseek/deepseek-chat:free", "ollama/qwen2.5:7b"],
+    "deepseek-v4.1-flash-think": ["openrouter/deepseek/deepseek-reasoner:free", "pollinations/ovh-reasoning"]
+  },
+  "dsh": {
+    "providerId": "quchenai",
+    "displayName": "QuchenAI 免费网关",
+    "profile": "desktop"
+  }
+}

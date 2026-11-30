@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QuchenAI-API 控制台</title>
+<style>
+:root{
+  --bg:#0b0f14; --panel:#121821; --panel2:#0e141b; --line:#1f2a37;
+  --text:#e6edf5; --dim:#8b9bb0; --accent:#4cc9a4; --accent2:#59a6ff;
+  --warn:#ffb347; --bad:#ff6b6b; --ok:#3ddc97;
+}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 600px at 15% -10%,#12303a 0%,transparent 60%),var(--bg);color:var(--text);
+  font:14px/1.55 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;min-height:100vh}
+a{color:var(--accent2)}
+.wrap{max-width:1180px;margin:0 auto;padding:22px 18px 60px}
+header{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;margin-bottom:18px}
+.brand{display:flex;gap:12px;align-items:center}
+.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,#4cc9a4,#59a6ff);display:grid;place-items:center;
+  font-weight:800;color:#06121a;font-size:19px}
+h1{font-size:20px;margin:0;letter-spacing:.4px}
+.sub{color:var(--dim);font-size:12px}
+.pill{display:inline-flex;gap:6px;align-items:center;padding:5px 11px;border-radius:999px;font-size:12px;border:1px solid var(--line);background:var(--panel)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--bad)}
+.dot.on{background:var(--ok);box-shadow:0 0 10px var(--ok)}
+.grid{display:grid;grid-template-columns:repeat(12,1fr);gap:14px}
+.card{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);border-radius:14px;padding:16px}
+.card h2{font-size:14px;margin:0 0 12px;color:var(--dim);font-weight:600;letter-spacing:.3px;text-transform:none}
+.col4{grid-column:span 4}.col6{grid-column:span 6}.col8{grid-column:span 8}.col12{grid-column:span 12}
+@media(max-width:900px){.col4,.col6,.col8{grid-column:span 12}}
+.kpis{display:flex;gap:18px;flex-wrap:wrap}
+.kpi{min-width:110px}
+.kpi .v{font-size:22px;font-weight:700}
+.kpi .k{color:var(--dim);font-size:12px}
+button{font:inherit;cursor:pointer;border-radius:9px;border:1px solid var(--line);background:#18212c;color:var(--text);padding:7px 12px;transition:.15s}
+button:hover{background:#202c3a;border-color:#2b3b4d}
+button.primary{background:linear-gradient(135deg,#4cc9a4,#3bb38f);color:#04140f;border:none;font-weight:700}
+button.ghost{background:transparent}
+button.danger{color:var(--bad);border-color:#41242a}
+button.sm{padding:4px 9px;font-size:12px}
+input,select,textarea{font:inherit;width:100%;background:#0a1017;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:8px 10px}
+textarea{min-height:74px;resize:vertical;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.grow{flex:1}
+.badge{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--dim)}
+.badge.ok{color:var(--ok);border-color:#1d4a3a;background:#0d2119}
+.badge.warn{color:var(--warn);border-color:#4a3a1d;background:#241d0d}
+.badge.bad{color:var(--bad);border-color:#4a1d1d;background:#240d0d}
+.badge.free{color:var(--accent);border-color:#1d4a44;background:#0b211d}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.muted{color:var(--dim)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line)}
+th{color:var(--dim);font-weight:600;font-size:12px}
+.scroll{max-height:340px;overflow:auto}
+.up{border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px;background:#0d131a}
+.up .head{display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap}
+.up .name{font-weight:700}
+.up .meta{color:var(--dim);font-size:12px}
+.keys{display:flex;flex-direction:column;gap:5px;margin-top:8px}
+.keyrow{display:flex;gap:8px;align-items:center;font-size:12px}
+.keyrow .val{font-family:ui-monospace,monospace;color:var(--dim);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.toast{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:8px;z-index:99}
+.toast .t{background:#16202b;border:1px solid var(--line);border-left:3px solid var(--accent);padding:10px 14px;border-radius:9px;
+  box-shadow:0 10px 30px #0008;max-width:420px;font-size:13px;animation:in .18s ease}
+.toast .t.bad{border-left-color:var(--bad)}
+@keyframes in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+.tab{padding:6px 12px;border-radius:9px;border:1px solid var(--line);background:#0e141b;cursor:pointer;font-size:13px}
+.tab.active{background:#17222e;border-color:#2b3b4d;color:var(--accent)}
+pre{background:#080d13;border:1px solid var(--line);border-radius:10px;padding:12px;overflow:auto;font-size:12px;max-height:280px}
+.hidden{display:none}
+.switch{position:relative;width:40px;height:22px;border-radius:999px;background:#22303f;border:1px solid var(--line);cursor:pointer;transition:.2s;flex:none}
+.switch:after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#8194a8;transition:.2s}
+.switch.on{background:#15403a}
+.switch.on:after{left:20px;background:var(--ok)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo">Q</div>
+      <div>
+        <h1>QuchenAI-API <span class="muted" style="font-size:12px">v1.0.0</span></h1>
+        <div class="sub"><span id="listen" class="mono">http://127.0.0.1:8787</span> · 本机 OpenAI / Anthropic 兼容网关</div>
+      </div>
+    </div>
+    <div class="row">
+      <span class="pill"><span id="dot" class="dot"></span><span id="state">连接中…</span></span>
+      <span class="pill">模型 <b id="kModels">–</b></span>
+      <span class="pill">上游 <b id="kUps">–</b></span>
+      <span class="pill">请求 <b id="kReq">–</b></span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <section class="card col8">
+      <h2>一键接入</h2>
+      <div class="row">
+        <button class="primary" id="btnApply">写入 DSH 配置</button>
+        <button id="btnGuide">生成接入指南</button>
+        <button id="btnEnv">导出环境变量</button>
+        <button class="ghost" id="btnCopyKey">复制 API Key</button>
+        <button class="ghost" id="btnTest">测一次模型</button>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <div class="grow">
+          <div class="sub">Base URL（OpenAI 兼容）</div>
+          <input id="baseURL" class="mono" readonly>
+        </div>
+        <div class="grow">
+          <div class="sub">API Key</div>
+          <input id="apiKey" class="mono" readonly>
+        </div>
+      </div>
+      <div class="sub" style="margin-top:8px" id="applyHint">点「写入 DSH 配置」会更新 cordis.patch.yml 的 provider 段并写 .env，重启 DSH 后生效。</div>
+    </section>
+
+    <section class="card col4">
+      <h2>运行状态</h2>
+      <div class="kpis">
+        <div class="kpi"><div class="v" id="sUptime">–</div><div class="k">运行时长</div></div>
+        <div class="kpi"><div class="v" id="sTokens">–</div><div class="k">累计 token</div></div>
+        <div class="kpi"><div class="v" id="sReq">–</div><div class="k">累计请求</div></div>
+      </div>
+      <div class="sub" style="margin-top:12px">最近模型调用</div>
+      <div class="scroll" style="max-height:150px"><table id="recent"></table></div>
+    </section>
+
+    <section class="card col12">
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">模型</h2>
+        <div class="row">
+          <input id="search" placeholder="搜索模型…" style="width:220px">
+          <button id="btnRefresh">刷新</button>
+          <button id="btnDiscover">模型发现（全部上游）</button>
+        </div>
+      </div>
+      <div class="scroll" style="margin-top:10px">
+        <table id="modelTable"></table>
+      </div>
+    </section>
+
+    <section class="card col12">
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">上游与密钥池</h2>
+        <div class="row">
+          <select id="tplSelect" style="width:220px"></select>
+          <button id="btnAddTpl">添加上游</button>
+        </div>
+      </div>
+      <div id="upstreams" style="margin-top:12px"></div>
+    </section>
+
+    <section class="card col6">
+      <h2>模型别名（智能路由）</h2>
+      <div class="sub">客户端只要请求别名，网关按候选链自动挑健康上游，失败即换下一个。</div>
+      <div class="scroll" style="margin-top:10px;max-height:260px"><table id="aliasTable"></table></div>
+      <div class="row" style="margin-top:10px">
+        <input id="aliasName" placeholder="别名，如 deepseek-v4.1-flash" style="width:46%">
+        <input id="aliasTargets" placeholder="候选，逗号分隔：pollinations/openai-fast, ..." class="grow">
+        <button id="btnAlias">保存</button>
+      </div>
+    </section>
+
+    <section class="card col6">
+      <h2>接入片段</h2>
+      <div class="tabs" id="snipTabs">
+        <div class="tab active" data-k="curl">curl</div>
+        <div class="tab" data-k="env">环境变量</div>
+        <div class="tab" data-k="python">Python</div>
+        <div class="tab" data-k="node">Node</div>
+        <div class="tab" data-k="claudeCode">Claude Code</div>
+      </div>
+      <pre id="snip">加载中…</pre>
+    </section>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const state = { data: null, snippets: null, tab: 'curl' }
+const $ = (s) => document.querySelector(s)
+
+function toast(msg, bad) {
+  const el = document.createElement('div')
+  el.className = 't' + (bad ? ' bad' : '')
+  el.textContent = msg
+  $('#toast').appendChild(el)
+  setTimeout(() => el.remove(), 4200)
+}
+async function api(path, opts = {}) {
+  const res = await fetch('/admin/api' + path, {
+    headers: { 'content-type': 'application/json' }, ...opts,
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  })
+  const json = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(json.error || res.statusText)
+  return json
+}
+function fmt(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n ?? '–') }
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])) }
+
+async function load() {
+  try {
+    const d = await api('/overview')
+    state.data = d
+    $('#dot').className = 'dot on'
+    $('#state').textContent = '运行中'
+    $('#listen').textContent = d.listen
+    $('#kModels').textContent = d.models.length
+    $('#kUps').textContent = d.upstreams.filter((u) => u.enabled).length + '/' + d.upstreams.length
+    $('#kReq').textContent = fmt(d.usage.requests)
+    $('#sUptime').textContent = Math.floor(d.uptimeSeconds / 60) + ' 分'
+    $('#sTokens').textContent = fmt((d.usage.promptTokens || 0) + (d.usage.completionTokens || 0))
+    $('#sReq').textContent = fmt(d.usage.requests)
+    $('#baseURL').value = d.listen + '/v1'
+    $('#apiKey').value = d.clientKey
+    renderRecent(d.usage.recent)
+    renderModels(d.models)
+    renderUpstreams(d)
+    renderAliases(d.aliases)
+    renderTemplates(d.templates)
+    await loadSnippets()
+  } catch (error) {
+    $('#dot').className = 'dot'
+    $('#state').textContent = '未连接'
+    toast('无法连接网关：' + error.message, true)
+  }
+}
+
+function renderRecent(rows) {
+  const el = $('#recent')
+  if (!rows?.length) { el.innerHTML = '<tr><td class="muted">暂无调用</td></tr>'; return }
+  el.innerHTML = `<tr><th>时间</th><th>模型</th><th>tok</th></tr>` + rows.slice(0, 10).map((r) =>
+    `<tr><td class="mono muted">${new Date(r.ts).toLocaleTimeString()}</td>
+     <td class="mono">${esc(r.requested || r.model || '?')}</td>
+     <td>${fmt((r.promptTokens || 0) + (r.completionTokens || 0))}</td></tr>`).join('')
+}
+
+function renderModels(models) {
+  const q = $('#search').value.trim().toLowerCase()
+  const rows = models.filter((m) => !q || m.id.toLowerCase().includes(q))
+  $('#modelTable').innerHTML =
+    `<tr><th>模型 ID</th><th>来源</th><th>上下文</th><th>状态</th><th></th></tr>` +
+    rows.map((m) => `<tr>
+      <td class="mono">${esc(m.id)}${m.alias ? ' <span class="badge">别名</span>' : ''}</td>
+      <td>${esc(m.provider)}${m.free ? ' <span class="badge free">免费</span>' : ''}</td>
+      <td class="muted">${fmt(m.context_window)}</td>
+      <td>${m.ready ? '<span class="badge ok">就绪</span>' : '<span class="badge warn">缺 key</span>'}</td>
+      <td class="row">
+        <button class="sm" onclick="copyText('${esc(m.id)}')">复制</button>
+        <button class="sm" onclick="quickTest('${esc(m.id)}')">测速</button>
+      </td></tr>`).join('')
+}
+
+function renderUpstreams(d) {
+  $('#upstreams').innerHTML = d.upstreams.map((u) => `
+    <div class="up" data-id="${esc(u.id)}">
+      <div class="head">
+        <div>
+          <div class="name">${esc(u.label)} <span class="badge">${esc(u.id)}</span>
+            ${u.free ? '<span class="badge free">免费额度</span>' : ''}
+            ${u.keyCount ? `<span class="badge ok">key ${u.readyKeys}/${u.keyCount}</span>` : (u.auth === 'none' ? '<span class="badge ok">匿名可用</span>' : '<span class="badge warn">未配置 key</span>')}
+          </div>
+          <div class="meta mono">${esc(u.baseURL)} · 模型 ${u.modelCount}</div>
+        </div>
+        <div class="row">
+          <div class="switch ${u.enabled ? 'on' : ''}" onclick="toggleUp('${esc(u.id)}', ${!u.enabled})"></div>
+          <button class="sm" onclick="discover('${esc(u.id)}')">模型发现</button>
+          <button class="sm" onclick="testUp('${esc(u.id)}')">测速</button>
+        </div>
+      </div>
+      <div class="keys">
+        ${u.models && u.models.length ? `<div class="sub mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${u.models.slice(0, 8).map((m) => esc(m.id)).join(' · ')}${u.models.length > 8 ? ' …' : ''}</div>` : ''}
+        ${u.keyCount ? '' : ''}
+      </div>
+      <div class="row" style="margin-top:8px">
+        <input class="grow mono" data-key-input="${esc(u.id)}" placeholder="粘贴 key（可多行/逗号分隔，批量导入）">
+        <button class="sm primary" onclick="addKeys('${esc(u.id)}')">导入</button>
+      </div>
+      ${u.keyCount ? `<div class="keys" id="keys-${esc(u.id)}">${renderKeys(u)}</div>` : ''}
+    </div>`).join('')
+}
+
+function renderKeys(u) {
+  return `<div class="sub">已导入 ${u.keyCount} 个 key（点“测试”验证；冷却中的 key 会自动恢复）</div>
+    <div class="row"><button class="sm ghost" onclick="clearCooldown('${esc(u.id)}')">清冷却</button>
+    <button class="sm danger" onclick="clearKeys('${esc(u.id)}')">清空 key</button></div>`
+}
+
+function renderAliases(aliases) {
+  const rows = Object.entries(aliases || {})
+  $('#aliasTable').innerHTML = `<tr><th>别名</th><th>候选链</th><th></th></tr>` + rows.map(([k, v]) =>
+    `<tr><td class="mono">${esc(k)}</td><td class="mono muted" style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc((v || []).join(' → '))}</td>
+     <td><button class="sm danger" onclick="delAlias('${esc(k)}')">删</button></td></tr>`).join('')
+}
+
+function renderTemplates(templates) {
+  $('#tplSelect').innerHTML = templates.map((t) =>
+    `<option value="${esc(t.id)}">${esc(t.label)}${t.free ? ' · 免费' : ''}</option>`).join('')
+}
+
+async function loadSnippets(modelHint) {
+  try {
+    const cfg = await api('/config')
+    state.snippets = cfg
+    const base = state.data?.listen + '/v1'
+    const key = state.data?.clientKey
+    const model = modelHint || 'qai-auto'
+    const snips = {
+      curl: `curl ${base}/chat/completions \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${model}","messages":[{"role":"user","content":"你好"}]}'`,
+      env: `OPENAI_BASE_URL=${base}\nOPENAI_API_KEY=${key}\nANTHROPIC_BASE_URL=${state.data?.listen}\nANTHROPIC_AUTH_TOKEN=${key}`,
+      python: `from openai import OpenAI\nclient = OpenAI(base_url="${base}", api_key="${key}")\nresp = client.chat.completions.create(model="${model}", messages=[{"role":"user","content":"你好"}])\nprint(resp.choices[0].message.content)`,
+      node: `import OpenAI from 'openai'\nconst client = new OpenAI({ baseURL: '${base}', apiKey: '${key}' })\nconst resp = await client.chat.completions.create({ model: '${model}', messages: [{ role: 'user', content: '你好' }] })\nconsole.log(resp.choices[0].message.content)`,
+      claudeCode: `export ANTHROPIC_BASE_URL=${state.data?.listen}\nexport ANTHROPIC_AUTH_TOKEN=${key}`,
+    }
+    state.snippets.text = snips
+    $('#snip').textContent = snips[state.tab]
+  } catch { /* 忽略 */ }
+}
+
+$('#snipTabs').addEventListener('click', (e) => {
+  const tab = e.target.closest('.tab'); if (!tab) return
+  document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'))
+  tab.classList.add('active'); state.tab = tab.dataset.k
+  $('#snip').textContent = state.snippets?.text?.[state.tab] ?? ''
+})
+
+window.copyText = async (text) => {
+  try { await navigator.clipboard.writeText(text); toast('已复制：' + text.slice(0, 40)) }
+  catch { toast('复制失败，请手动选择', true) }
+}
+$('#btnCopyKey').onclick = () => copyText($('#apiKey').value)
+$('#search').oninput = () => state.data && renderModels(state.data.models)
+$('#btnRefresh').onclick = load
+$('#btnDiscover').onclick = async () => {
+  toast('正在从各上游拉取模型清单…')
+  const r = await api('/discover', { method: 'POST', body: {} })
+  toast('发现完成：' + JSON.stringify(r.results))
+  load()
+}
+$('#btnApply').onclick = async () => {
+  const r = await api('/apply', { method: 'POST', body: { targets: ['dsh'] } })
+  const first = r.results?.[0]
+  if (first?.ok) toast('已写入 ' + first.patchFile + '（备份 ' + (first.backup || '无') + '）。重启 DSH 后选择 QuchenAI 模型。')
+  else toast('写入失败：' + (first?.error || '未知'), true)
+}
+$('#btnGuide').onclick = async () => {
+  const r = await api('/apply', { method: 'POST', body: { targets: ['guide'] } })
+  toast('接入指南已生成：' + r.results?.[0]?.file)
+}
+$('#btnEnv').onclick = async () => {
+  const r = await api('/apply', { method: 'POST', body: { targets: ['env'] } })
+  toast('环境变量已写入：' + r.results?.[0]?.file)
+}
+$('#btnTest').onclick = async () => {
+  const model = $('#snip').value?.match?.(/model":"([^"]+)/)?.[1] || 'auto'
+  toast('正在请求模型…')
+  const r = await api('/test', { method: 'POST', body: { model: 'auto' } })
+  if (r.ok) toast(`成功 ${r.ms}ms · ${r.provider}/${r.model} · 回复：${r.sample}`)
+  else toast('失败：' + (r.error?.message || '未知'), true)
+  load()
+}
+window.quickTest = async (model) => {
+  toast('测试 ' + model + ' …')
+  const r = await api('/test', { method: 'POST', body: { model } })
+  if (r.ok) toast(`成功 ${r.ms}ms · ${r.provider}/${r.model} · ${r.sample}`)
+  else toast('失败：' + (r.error?.message || '未知'), true)
+}
+window.toggleUp = async (id, enabled) => {
+  await api('/upstream', { method: 'POST', body: { id, patch: { enabled } } })
+  toast((enabled ? '已启用 ' : '已停用 ') + id); load()
+}
+window.discover = async (id) => {
+  toast('拉取 ' + id + ' 模型清单…')
+  const r = await api('/discover', { method: 'POST', body: { id } })
+  toast(id + ' 发现 ' + (r.results?.[id]?.count ?? 0) + ' 个模型'); load()
+}
+window.testUp = async (id) => {
+  const ov = state.data?.upstreams?.find((u) => u.id === id)
+  const model = ov?.models?.[0]?.id ? id + '/' + ov.models[0].id : 'auto'
+  await quickTest(model)
+}
+window.addKeys = async (id) => {
+  const input = document.querySelector(`[data-key-input="${id}"]`)
+  const raw = input?.value?.trim()
+  if (!raw) { toast('先粘贴 key', true); return }
+  const values = raw.split(/[\s,;]+/).filter(Boolean)
+  const r = await api('/key', { method: 'POST', body: { upstream: id, values } })
+  input.value = ''
+  toast(`已导入 ${r.added} 个 key（共 ${r.total}）`); load()
+}
+window.clearKeys = async (id) => {
+  const cfg = await api('/config')
+  const up = cfg.upstreams?.[id]
+  if (!up) return
+  for (const k of up.keys) await api('/key/delete', { method: 'POST', body: { upstream: id, value: k.value } })
+  toast('已清空 ' + id + ' 的 key'); load()
+}
+window.clearCooldown = async (id) => {
+  await api('/key/clear-cooldown', { method: 'POST', body: { upstream: id } })
+  toast('已清除 ' + id + ' 的冷却'); load()
+}
+window.delAlias = async (name) => {
+  await api('/alias', { method: 'POST', body: { name, targets: [] } })
+  toast('已删除别名 ' + name); load()
+}
+$('#btnAlias').onclick = async () => {
+  const name = $('#aliasName').value.trim()
+  const targets = $('#aliasTargets').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+  if (!name || !targets.length) { toast('别名与候选都要填', true); return }
+  await api('/alias', { method: 'POST', body: { name, targets } })
+  toast('已保存别名 ' + name); load()
+}
+$('#btnAddTpl').onclick = async () => {
+  const id = $('#tplSelect').value
+  await api('/upstream', { method: 'POST', body: { id, template: id, patch: { enabled: true } } })
+  toast('已添加上游 ' + id); load()
+}
+
+load()
+setInterval(load, 15000)
+</script>
+</body>
+</html>
