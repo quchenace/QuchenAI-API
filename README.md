@@ -105,6 +105,19 @@ node bin/qai.mjs discover --id openrouter
 单个来源限流时自动换下一个；全部限流时按最早冷却时间排队放行（默认最多等 75 秒），
 客户端只会觉得"慢"，不会收到 429。
 
+### 实测记录（本机 2026-11-30）
+
+| 来源 | 无 key 实测 | 结论 |
+| --- | --- | --- |
+| `text.pollinations.ai` | 200，模型清单只剩 `openai-fast`（匿名档），约 45 秒 1 次/IP | 兜底可用；要"不限量"必须填 Pollinations key |
+| `api.groq.com` / `api.cerebras.ai` / `api.together.xyz` | 403 | 必须 key |
+| `api.nvidia.com` | 200（30 个模型可列） | 推理仍需 key |
+| `openrouter.ai` | 200（475 个模型可列） | 推理需 key，`:free` 模型免费 |
+| `models.github.ai` | 本机出口被中间设备拦成 `text/plain OK`，非 JSON | 网关识别为"假成功"自动换源，不污染客户端 |
+
+所以本项目的定位是：**把你手上所有免费额度榨干并池化成一条不中断的通道**，
+而不是凭空造额度。多个来源 + 每个来源多把 key + 本机模型 = 实际上感知不到限额。
+
 ## 5. DSH 插件（dsh-quchenai）
 
 插件只做编排，不复制网关逻辑（全部动作走本机管理接口）：
