@@ -113,11 +113,14 @@ try {
     `events=${[...new Set(events)].join('/')} text="${text.slice(0, 30)}"`)
 } catch (e) { push('anthropic 流式 SSE', false, String(e.message || e)) }
 
-/* 6. 模型列表 + record */
+/* 6. 模型列表 + record —— 门面模式下只应有 1 个模型 */
 try {
   const res = await fetch(`${BASE}/v1/models`, { headers: auth })
   const json = await res.json()
-  push('模型列表', res.ok && json.data?.length >= 3, `${json.data?.length} 个（示例 ${json.data?.[0]?.id}）`)
+  const facade = cfg.facade?.enabled
+  const expect = facade ? 1 : 3
+  push('模型列表', res.ok && json.data?.length >= expect,
+    `${json.data?.length} 个（示例 ${json.data?.[0]?.id}）${facade ? ' [门面模式：应只有 1 个]' : ''}`)
 } catch (e) { push('模型列表', false, String(e.message || e)) }
 
 /* 7. 鉴权 */
