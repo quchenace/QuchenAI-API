@@ -156,7 +156,7 @@ export function earliestCooldown(cfg, candidates, now = Date.now()) {
 
 /** 把请求体里的 model 换成上游实际模型。 */
 function rewriteBody(body, model) {
-  const next = { ...body, model }
+  const next = raiseTokenFloor({ ...body, model }, model)
   delete next.qai
   return next
 }
@@ -231,6 +231,25 @@ export function failureInfo(res, text) {
 export function shouldRetry(cfg, status) {
   const list = cfg.routing?.retryOn ?? [429, 500, 502, 503, 504]
   return list.includes(status) || status === 0
+}
+
+/** 推理型模型（正文之前要先生成 CoT）需要的最低输出预算，低于此值必然被 length 截断。 */
+const REASONING_MODEL_HINTS = /(glm|kimi|think|reason|v4\.pro|-pro$|evolving)/i
+
+/**
+ * 请求体 token 下限修正：推理型模型至少给 REASONING_MIN_TOKENS。
+ * 客户端只给 100 时，直接抬到下限，省掉"先空回复再放大预算"的一次来回。
+ */
+export const REASONING_MIN_TOKENS = 2048
+
+export function raiseTokenFloor(body, upstreamModel) {
+  if (!upstreamModel || !REASONING_MODEL_HINTS.test(upstreamModel)) return body
+  const current = Number(body.max_tokens ?? body.max_output_tokens ?? 0)
+  if (current >= REASONING_MIN_TOKENS) return body
+  const next = { ...body }
+  if (next.max_tokens != null || next.max_output_tokens == null) next.max_tokens = REASONING_MIN_TOKENS
+  if (next.max_output_tokens != null) next.max_output_tokens = REASONING_MIN_TOKENS
+  return next
 }
 
 export { authHeaders, estimateTokens, messagesText, cooldownFor, rewriteBody, reasoningStarved }
