@@ -89,7 +89,8 @@ pre{background:#080d13;border:1px solid var(--line);border-radius:10px;padding:1
     </div>
     <div class="row">
       <span class="pill"><span id="dot" class="dot"></span><span id="state">连接中…</span></span>
-      <span class="pill">模型 <b id="kModels">–</b></span>
+      <span class="pill">可用 <b id="kReady">–</b>/<b id="kModels">–</b></span>
+      <span class="pill">冷却 <b id="kCool">–</b></span>
       <span class="pill">上游 <b id="kUps">–</b></span>
       <span class="pill">请求 <b id="kReq">–</b></span>
     </div>
@@ -213,6 +214,12 @@ async function load() {
     $('#kModels').textContent = d.models.length
     $('#kUps').textContent = d.upstreams.filter((u) => u.enabled).length + '/' + d.upstreams.length
     $('#kReq').textContent = fmt(d.usage.requests)
+    // 实时可用/冷却：来自模型级额度状态
+    const enabledUps = d.upstreams.filter((u) => u.enabled)
+    const ready = enabledUps.reduce((n, u) => n + (u.okCount ?? 0), 0)
+    const cooling = enabledUps.reduce((n, u) => n + (u.coolingCount ?? 0), 0)
+    $('#kReady').textContent = ready
+    $('#kCool').textContent = cooling
     $('#sUptime').textContent = Math.floor(d.uptimeSeconds / 60) + ' 分'
     $('#sTokens').textContent = fmt((d.usage.promptTokens || 0) + (d.usage.completionTokens || 0))
     $('#sReq').textContent = fmt(d.usage.requests)
@@ -243,13 +250,29 @@ function renderRecent(rows) {
 function renderModels(models) {
   const q = $('#search').value.trim().toLowerCase()
   const rows = models.filter((m) => !q || m.id.toLowerCase().includes(q))
+  // 把模型级额度状态并进表里：可用 / 冷却 / 未测
+  const stateOf = {}
+  for (const u of (state.data?.upstreams ?? [])) {
+    for (const m of (u.models ?? [])) stateOf[`${u.id}/${m.id}`] = m
+  }
+  const badge = (id) => {
+    const st = stateOf[id]
+    if (!st) return '<span class="badge">未测</span>'
+    if (st.cooling) {
+      const left = Math.max(0, Math.round((st.until - Date.now()) / 1000))
+      return `<span class="badge warn">冷却 ${left}s</span>`
+    }
+    if (st.ok === true) return `<span class="badge ok">可用${st.lastMs ? ' ' + st.lastMs + 'ms' : ''}</span>`
+    if (st.ok === false) return '<span class="badge bad">待恢复</span>'
+    return '<span class="badge">未测</span>'
+  }
   $('#modelTable').innerHTML =
-    `<tr><th>模型 ID</th><th>来源</th><th>上下文</th><th>状态</th><th></th></tr>` +
+    `<tr><th>模型 ID</th><th>来源</th><th>上下文</th><th>额度状态</th><th></th></tr>` +
     rows.map((m) => `<tr>
       <td class="mono">${esc(m.id)}${m.alias ? ' <span class="badge">别名</span>' : ''}</td>
       <td>${esc(m.provider)}${m.free ? ' <span class="badge free">免费</span>' : ''}</td>
       <td class="muted">${fmt(m.context_window)}</td>
-      <td>${m.ready ? '<span class="badge ok">就绪</span>' : '<span class="badge warn">缺 key</span>'}</td>
+      <td>${m.alias ? '<span class="badge ok">智能路由</span>' : badge(m.id)}</td>
       <td class="row">
         <button class="sm" onclick="copyText('${esc(m.id)}')">复制</button>
         <button class="sm" onclick="quickTest('${esc(m.id)}')">测速</button>
