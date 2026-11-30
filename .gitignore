@@ -16,3 +16,5 @@ docs/scan-list.json
 docs/scan-chat.json
 docs/hunt.json
 docs/precise.json
+docs/leaked-keys.json
+docs/apply-*.json
