@@ -40,6 +40,7 @@ const FILES = [
   'scripts/tune-aliases.mjs',
   'scripts/tune-aliases-stable.mjs',
   'scripts/build-pool.mjs',
+  'scripts/tune-aliases-quality.mjs',
   'scripts/purge-paid-keys.mjs',
   'scripts/push-via-api.mjs',
   'tests/acceptance.mjs',
