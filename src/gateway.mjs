@@ -83,73 +83,136 @@ export async function discoverModels(upstream, { timeoutMs = 20000 } = {}) {
 }
 
 /**
+ * 模型级额度状态（per upstream + model）。
+ * 免费上游的额度是按「模型」扣的：某个模型配额耗尽，同源别的模型往往还能用。
+ * 因此必须在模型粒度记冷却，否则一个模型挂了会把整个上游拖黑，白丢可用额度。
+ */
+export function modelStateOf(upstream, modelId) {
+  const states = (upstream.modelState ??= {})
+  const entry = states[modelId]
+  if (entry) return { ok: entry.ok !== false, lastMs: entry.lastMs ?? 0, lastOkAt: entry.lastOkAt ?? 0, failCount: entry.failCount ?? 0, cooldownUntil: entry.cooldownUntil ?? 0, reason: entry.reason ?? '' }
+  return { ok: null, lastMs: 0, lastOkAt: 0, failCount: 0, cooldownUntil: 0, reason: '' }
+}
+
+/** 某模型是否在冷却窗口内。 */
+export function modelCooling(upstream, modelId, now = Date.now()) {
+  return (modelStateOf(upstream, modelId).cooldownUntil ?? 0) > now
+}
+
+export function setModelState(upstream, modelId, patch) {
+  upstream.modelState ??= {}
+  upstream.modelState[modelId] = { ...(upstream.modelState[modelId] ?? {}), ...patch }
+}
+
+/**
+ * 模型级冷却时长：免费额度是按模型扣的。
+ *  402 FREE_LIMIT → 配额真耗尽，冷却 30 分钟（等额度窗口恢复）
+ *  429           → 频率限流，用 retry-after 但**封顶 10 分钟**：上游常给夸张的 retry-after（半小时以上），
+ *                  照抄会让池子长时间空转；封顶后到期由再生守护实测确认，恢复更快
+ *  401/403       → 该模型无权访问，冷却 12 小时
+ *  404           → 模型不存在，冷却 24 小时（基本不会再变）
+ *  400           → 请求形态不对，冷却 10 分钟
+ *  其他          → 不冷却模型（可能是上游整体问题）
+ */
+export function modelCooldownFor(status, retryAfterHeader) {
+  const ra = Number(retryAfterHeader)
+  if (status === 404) return 24 * 60 * 60 * 1000
+  if (status === 401 || status === 403) return 12 * 60 * 60 * 1000
+  if (status === 402) return 30 * 60 * 1000
+  if (status === 429) return Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 10 * 60 * 1000) : 5 * 60 * 1000
+  if (status === 400) return 10 * 60 * 1000
+  return 0
+}
+
+/** 让一个模型排序靠前/靠后：成功过的按实测延迟排，未知的居中，冷却的垫底。 */
+function modelRank(upstream, modelId, now) {
+  const st = modelStateOf(upstream, modelId)
+  if (st.cooldownUntil > now) return { bucket: 2, key: st.cooldownUntil }
+  if (st.ok === true) return { bucket: 0, key: st.lastMs || 9999 }
+  if (st.ok === false) return { bucket: 1, key: st.failCount }
+  return { bucket: 1, key: 5000 }
+}
+
+/**
  * 选出可尝试的上游候选链。
- * 顺序：显式 provider → 别名表 → 所有启用上游中含该模型的 → auto（按健康度+能力排序）。
- * 上游级冷却中的来源会排到最后（除非它是唯一选择），避免每次请求都撞限速。
+ * 顺序：显式 provider → 别名表 → 模型 id 精确命中 → auto。
+ * 排序：成功过的快模型 → 未知 → 失败过的 → 冷却中的（垫底，仅在没有别的时才用）。
  */
 export function pickCandidates(cfg, requestedModel, { needsTools = false } = {}) {
   const { provider, model } = parseRoute(requestedModel)
   const now = Date.now()
-  const out = []
-  const cooling = []
-  const push = (upstreamId, modelId, bucket = out) => {
+  const live = []
+  const seen = new Set()
+
+  const consider = (upstreamId, modelId, sourceRank) => {
     const up = cfg.upstreams[upstreamId]
     if (!up || up.enabled === false) return
     if (!modelId) return
-    if (out.some((c) => c.upstreamId === upstreamId && c.model === modelId)) return
-    if (cooling.some((c) => c.upstreamId === upstreamId && c.model === modelId)) return
-    const keys = availableKeys(up)
-    if (keys.length === 0) return
-    const entry = { upstreamId, model: modelId, upstream: up }
-    // 上游整体在冷却（被限速过）→ 排到最后，只有别的都没了才用它
-    if ((up.health?.cooldownUntil ?? 0) > now) cooling.push(entry)
-    else bucket.push(entry)
+    const dedupe = `${upstreamId}\u0000${modelId}`
+    if (seen.has(dedupe)) return
+    // 匿名上游不需要 key；需要 key 的必须有可用 key
+    if (up.auth !== 'none' && availableKeys(up).length === 0) return
+    seen.add(dedupe)
+    const rank = modelRank(up, modelId, now)
+    const toolsFit = needsTools ? (up.supportsTools === false ? 4 : up.supportsTools === true ? 0 : 2) : 0
+    const tierBonus = up.tier === 'frontier' ? 0 : up.tier === 'balanced' ? 1 : 2
+    live.push({
+      upstreamId,
+      model: modelId,
+      upstream: up,
+      rank: rank.bucket * 100 + rank.key / 1000 + sourceRank + toolsFit + tierBonus,
+    })
   }
 
   if (provider && provider !== 'auto') {
-    push(provider, model)
+    consider(provider, model, 0)
   } else {
     const alias = cfg.aliases?.[model]
     if (Array.isArray(alias)) {
-      for (const target of alias) {
-        if (target === 'auto') continue
+      alias.forEach((target, i) => {
+        if (target === 'auto') return
         const idx = target.indexOf('/')
-        if (idx > 0) push(target.slice(0, idx), target.slice(idx + 1))
-      }
+        if (idx > 0) consider(target.slice(0, idx), target.slice(idx + 1), i * 3)
+      })
     }
     if (provider !== 'auto') {
       for (const [id, up] of Object.entries(cfg.upstreams)) {
         if (up.enabled === false) continue
         if (!up.models?.some((m) => m.id === model)) continue
-        push(id, model)
+        consider(id, model, 10)
       }
     }
   }
 
-  const wanted = out.length === 0 || model === 'auto' || provider === 'auto'
+  const wanted = live.length === 0 || model === 'auto' || provider === 'auto' || model === 'qai-smart' || model === 'smart'
   if (wanted) {
-    const enabled = Object.values(cfg.upstreams).filter((u) => u.enabled !== false && availableKeys(u).length > 0)
-    const score = (u) => {
-      const keys = availableKeys(u).filter(Boolean).length
-      const health = u.health ?? {}
-      const cool = (health.cooldownUntil ?? 0) > now ? -6 : 0
-      const recentFail = (health.failStreak ?? 0) > 0 ? -3 : 0
-      const tool = needsTools ? (u.supportsTools === false ? -4 : u.supportsTools === true ? 3 : 0) : 0
-      return (u.free ? 3 : 0) + (keys > 0 ? 2 : 0) + (u.models?.length ? 1 : 0) + recentFail + tool + cool
-    }
-    enabled.sort((a, b) => score(b) - score(a))
-    for (const up of enabled) {
-      for (const m of (up.models ?? []).slice(0, 6)) push(up.id, m.id)
+    // 把每个启用上游的全部模型都纳入池子，按模型级健康度排序
+    for (const [id, up] of Object.entries(cfg.upstreams)) {
+      if (up.enabled === false) continue
+      for (const m of up.models ?? []) consider(id, m.id, 20)
     }
   }
-  return [...out, ...cooling]
+
+  const nowFilter = live.filter((c) => modelStateOf(c.upstream, c.model).cooldownUntil <= now)
+  const cooling = live.filter((c) => modelStateOf(c.upstream, c.model).cooldownUntil > now)
+  nowFilter.sort((a, b) => a.rank - b.rank)
+  cooling.sort((a, b) => modelStateOf(a.upstream, a.model).cooldownUntil - modelStateOf(b.upstream, b.model).cooldownUntil)
+  return [...nowFilter.map(strip), ...cooling.map(strip)]
 }
+
+function strip(c) { return { upstreamId: c.upstreamId, model: c.model, upstream: c.upstream } }
 
 /** 所有候选里最早结束冷却的时刻；没有冷却返回 null。 */
 export function earliestCooldown(cfg, candidates, now = Date.now()) {
-  const stamps = candidates
-    .map((c) => cfg.upstreams[c.upstreamId]?.health?.cooldownUntil ?? 0)
-    .filter((t) => t > now)
+  const stamps = []
+  for (const c of candidates) {
+    const up = cfg.upstreams[c.upstreamId]
+    if (!up) continue
+    const m = modelStateOf(up, c.model).cooldownUntil ?? 0
+    if (m > now) stamps.push(m)
+    const u = up.health?.cooldownUntil ?? 0
+    if (u > now) stamps.push(u)
+  }
   if (!stamps.length) return null
   return Math.min(...stamps)
 }
